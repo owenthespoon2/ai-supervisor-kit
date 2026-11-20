@@ -118,3 +118,6 @@ Newest at the bottom. One entry per measured finding or change.
 - Finding: the supervisor checked the TUI by driving it headless (Textual `run_test`) with real read-only loaders and actions stubbed, saving SVG screenshots and extracting their text. ~4 calls; found 3 layout issues the unit tests passed over.
 - Slip: a board Edit failed (file changed since read) and the runner was launched anyway; it stopped at once ("no open task"). Check the edit result before launching.
 - Status: applied
+
+### 2026-11-20 — supervisor batches of 1-5 tasks (spoon-archive)
+- 14 tasks in 4 batches, all first try; sonnet tasks with exact files ~15k cache-read per call vs ~24k for opus. Pre-diagnosing with one read-only DB count (diary review docs stopped on the day of the production-build switch) gave the task its cause in one line. Writing board text from a scratch file and editing with a node script file avoids shell-quoting failures (an apostrophe broke one inline node -e).
