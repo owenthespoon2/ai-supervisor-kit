@@ -6,7 +6,8 @@
   "offPeakOnly": true,
   "yenPerUsd": 150,
   "repoDir": "C:/Projects/spoon-archive/spoon-archive",
+  "designModel": "gpt-6-luna",
   "maxFails": 3,
   "stateDir": "./state",
-  "_notes": "provider: deepseek | copilot (copilot model e.g. github-copilot/gpt-5, yen 0, requests counted). caps in yen. Hub will own the live copy; runner re-reads it before every step."
+  "_notes": "provider: deepseek | copilot | copilot-cli (copilot-cli: model auto, DESIGN- tasks use designModel, yen 0, premiumRequests recorded; copilot model e.g. github-copilot/gpt-5, yen 0, requests counted). caps in yen. Hub will own the live copy; runner re-reads it before every step."
 }

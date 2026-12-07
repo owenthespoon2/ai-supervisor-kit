@@ -48,6 +48,42 @@ export function parseUsage(out) {
   return { ...u, lesson: lesson.slice(0, 240) };
 }
 
+// Parse `copilot -p ... --output-format json` JSONL: assistant events carry "model", last line is the result event.
+export function parseCopilotUsage(out) {
+  const r = { premiumRequests: 0, model: '', linesAdded: 0, linesRemoved: 0, filesModified: [], exitCode: null };
+  for (const line of String(out).split(/\r?\n/)) {
+    if (!line.trim().startsWith('{')) continue;
+    let ev; try { ev = JSON.parse(line); } catch { continue; }
+    if (typeof ev.model === 'string' && ev.model) r.model = ev.model;
+    else if (typeof ev.data?.model === 'string' && ev.data.model) r.model = ev.data.model;
+    if (ev.type === 'result') {
+      r.exitCode = ev.exitCode ?? null;
+      const u = ev.usage || {};
+      r.premiumRequests = u.premiumRequests || 0;
+      r.linesAdded = u.codeChanges?.linesAdded || 0; r.linesRemoved = u.codeChanges?.linesRemoved || 0;
+      r.filesModified = u.codeChanges?.filesModified || [];
+    }
+  }
+  return r;
+}
+
+/** Model for a task: DESIGN- tasks use config.designModel, else config.model (default auto). */
+export function copilotModel(cfg, taskId) {
+  if (/^DESIGN-/.test(taskId || '')) return cfg.designModel || 'gpt-6-luna';
+  return cfg.model || 'auto';
+}
+
+function runCopilot(cfg, model, prompt) {
+  if (process.platform === 'win32') prompt = '"' + shellSafePrompt(prompt) + '"';
+  return new Promise((resolve) => {
+    const t0 = Date.now(); let out = '';
+    const p = spawn('copilot', ['-p', prompt, '--model', model, '--output-format', 'json', '--no-ask-user', '--allow-all-tools'], { cwd: cfg.repoDir, shell: process.platform === 'win32' });
+    p.stdout.on('data', (d) => (out += d)); p.stderr.on('data', () => {});
+    p.on('close', (code) => resolve({ code, out, ms: Date.now() - t0 }));
+    p.on('error', () => resolve({ code: -1, out, ms: Date.now() - t0 }));
+  });
+}
+
 const readJson = (p, d) => { try { return JSON.parse(fs.readFileSync(p, 'utf8')); } catch { return d; } };
 const writeState = (dir, s) => fs.writeFileSync(path.join(dir, 'state.json'), JSON.stringify({ ...s, updated: new Date().toISOString() }, null, 2));
 
@@ -93,8 +129,9 @@ export async function main(argv) {
     const task = pickTask(board);
     if (!task) { writeState(stateDir, { status: 'idle', reason: 'no open task', yen: { total, day } }); console.log('no open task'); return 0; }
     const prompt = buildPrompt(tpl, cfg.repoDir, task.line);
-    const model = cfg.model;
-    const estNext = cfg.provider === 'copilot' ? 0 : avg;
+    const isCli = cfg.provider === 'copilot-cli';
+    const model = isCli ? copilotModel(cfg, task.id) : cfg.model;
+    const estNext = cfg.provider === 'copilot' || isCli ? 0 : avg;
     const d = decide({ spent: { task: 0, day, total }, caps: cfg.caps, estNext, offPeakOnly: cfg.offPeakOnly, peak: isPeak(new Date()) });
 
     if (args.dryRun) {
@@ -107,12 +144,13 @@ export async function main(argv) {
     if (d.action === 'pause') { writeState(stateDir, { status: 'paused', task: task.id, reason: d.reason, yen: { total, day } }); console.log('paused:', d.reason); return 0; }
 
     writeState(stateDir, { status: 'running', task: task.id, step: 'opencode session', provider: cfg.provider, model, yen: { total, day } });
-    const r = await runOpenCode(cfg, model, prompt);
-    const u = parseUsage(r.out);
-    const yen = costUsd({ provider: cfg.provider, input: u.input, output: u.output, cacheRead: u.cacheRead, offPeak: !isPeak(new Date()) }) * (cfg.yenPerUsd || 150);
+    const r = isCli ? await runCopilot(cfg, model, prompt) : await runOpenCode(cfg, model, prompt);
+    const cu = isCli ? parseCopilotUsage(r.out) : null;
+    const u = isCli ? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, steps: 0, lesson: '' } : parseUsage(r.out);
+    const yen = isCli ? 0 : costUsd({ provider: cfg.provider, input: u.input, output: u.output, cacheRead: u.cacheRead, offPeak: !isPeak(new Date()) }) * (cfg.yenPerUsd || 150);
     const ok = r.code === 0 && !fs.readFileSync(path.join(cfg.repoDir, 'BOARD.md'), 'utf8').includes(task.line);
     total += yen; day += yen;
-    fs.appendFileSync(runsFile, JSON.stringify({ ts: new Date().toISOString(), task: task.id, provider: cfg.provider, model, tokens: { in: u.input, out: u.output, cacheRead: u.cacheRead, cacheWrite: u.cacheWrite }, yen: Math.round(yen * 100) / 100, requests: cfg.provider === 'copilot' ? Math.max(1, u.steps) : undefined, durationMs: r.ms, result: ok ? 'done' : 'fail', lesson: u.lesson }) + '\n');
+    fs.appendFileSync(runsFile, JSON.stringify({ ts: new Date().toISOString(), task: task.id, provider: cfg.provider, model: cu?.model || model, premiumRequests: cu ? cu.premiumRequests : undefined, tokens: { in: u.input, out: u.output, cacheRead: u.cacheRead, cacheWrite: u.cacheWrite }, yen: Math.round(yen * 100) / 100, requests: cfg.provider === 'copilot' ? Math.max(1, u.steps) : undefined, durationMs: r.ms, result: ok ? 'done' : 'fail', lesson: u.lesson }) + '\n');
     if (breaker.record(ok)) { writeState(stateDir, { status: 'halted', task: task.id, reason: `${breaker.fails} failures in a row`, yen: { total, day } }); console.log('breaker halted'); return 1; }
   }
 }

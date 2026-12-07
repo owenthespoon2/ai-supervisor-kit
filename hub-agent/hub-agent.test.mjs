@@ -66,3 +66,19 @@ import { shellSafePrompt } from './runner.mjs';
 test('shellSafePrompt makes a one-line cmd-safe prompt', () => {
   assert.equal(shellSafePrompt('Do A & B\n| "x" <y> 50%^'), 'Do A B x y 50');
 });
+
+import { parseCopilotUsage, copilotModel } from './runner.mjs';
+const COPILOT_FIXTURE = [
+  '{"type":"assistant.message","model":"gpt-6-luna","content":"hi"}',
+  'not json',
+  '{"type":"result","exitCode":0,"usage":{"premiumRequests":1,"totalApiDurationMs":900,"sessionDurationMs":1200,"codeChanges":{"linesAdded":12,"linesRemoved":3,"filesModified":["a.ts","b.ts"]}}}',
+].join('\n');
+test('parseCopilotUsage reads the result line and model', () => {
+  assert.deepEqual(parseCopilotUsage(COPILOT_FIXTURE), { premiumRequests: 1, model: 'gpt-6-luna', linesAdded: 12, linesRemoved: 3, filesModified: ['a.ts', 'b.ts'], exitCode: 0 });
+  assert.equal(parseCopilotUsage('').premiumRequests, 0);
+});
+test('copilotModel: auto default, DESIGN- uses designModel', () => {
+  assert.equal(copilotModel({}, 'FIX-1'), 'auto');
+  assert.equal(copilotModel({}, 'DESIGN-X-1'), 'gpt-6-luna');
+  assert.equal(copilotModel({ designModel: 'm2' }, 'DESIGN-X-1'), 'm2');
+});

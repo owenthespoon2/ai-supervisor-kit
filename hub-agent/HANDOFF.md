@@ -12,3 +12,8 @@ Not done / verify next:
 ## Verified 8 Dec
 - `opencode run --format json` event shape checked on a local model: `{"type":"step_finish","part":{"type":"step-finish","tokens":{"input","output","reasoning","cache":{"read","write"}}}}`. parseUsage counts reasoning as output (DeepSeek bills it so).
 - Copilot model id still unverified: run `opencode models github-copilot` after `/connect`.
+
+## Copilot route (8 Dec)
+- OpenCode's GitHub Copilot route FAILS: Fusion is first-party only. Use provider `copilot-cli` (GitHub Copilot CLI 1.0.122, signed in): runs `copilot -p "<prompt>" --model <auto|gpt-6-luna|...> --output-format json --no-ask-user --allow-all-tools` in repoDir.
+- Default model `auto`; tasks whose id starts with `DESIGN-` use config `designModel` (default `gpt-6-luna`). The CLI has `view` and `powershell` tools so design tasks can screenshot and self-check.
+- parseCopilotUsage reads the JSONL: last line is the `result` event (premiumRequests, codeChanges); assistant events carry `model`. runs.jsonl records `premiumRequests` and `model`; yen = 0. Tested with a fixture only, no real call yet.
