@@ -1,8 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { PassThrough } from 'node:stream';
 import { execFileSync } from 'node:child_process';
 import { costUsd, costYen } from './pricing.mjs';
 import { isPeak } from './schedule.mjs';
@@ -48,6 +50,8 @@ test('pick-task', () => {
     '- [ ] **C-2:** later',
   ].join('\n');
   assert.equal(pickTask(t).id, 'C-1');
+  assert.equal(pickTask(t, 'C-2').id, 'C-2');
+  assert.equal(pickTask(t, 'B-3'), null);
   assert.equal(pickTask('- [x] **A:**'), null);
 });
 test('breaker', () => {
@@ -57,7 +61,7 @@ test('breaker', () => {
   assert.equal(b.record(false), true);
 });
 
-import { parseUsage, buildPrompt, parseArgs, isAllowanceFailure, runCopilotWithFallback, blockStillOpenTask, commitStagedTask } from './runner.mjs';
+import { parseUsage, buildPrompt, parseArgs, isAllowanceFailure, runCopilotWithFallback, blockStillOpenTask, commitStagedTask, collectProcessOutput, sendTelegramPing } from './runner.mjs';
 test('runner helpers', () => {
   const out = '{"type":"step_finish","part":{"type":"step-finish","tokens":{"input":100,"output":50,"cache":{"read":10,"write":5}}}}\nnoise\n{"type":"text","part":{"type":"text","text":"x\\nlesson here"}}';
   const u = parseUsage(out);
@@ -71,7 +75,7 @@ test('shellSafePrompt makes a one-line cmd-safe prompt', () => {
   assert.equal(shellSafePrompt('Do A & B\n| "x" <y> 50%^'), 'Do A B x y 50');
 });
 
-import { parseCopilotUsage, copilotModel } from './runner.mjs';
+import { parseCopilotUsage, parseCopilotUsageSnapshot, copilotModel } from './runner.mjs';
 const COPILOT_FIXTURE = [
   '{"type":"assistant.message","model":"gpt-6-luna","content":"hi"}',
   'not json',
@@ -80,6 +84,10 @@ const COPILOT_FIXTURE = [
 test('parseCopilotUsage reads the result line and model', () => {
   assert.deepEqual(parseCopilotUsage(COPILOT_FIXTURE), { premiumRequests: 1, model: 'gpt-6-luna', linesAdded: 12, linesRemoved: 3, filesModified: ['a.ts', 'b.ts'], exitCode: 0 });
   assert.equal(parseCopilotUsage('').premiumRequests, 0);
+});
+test('parseCopilotUsageSnapshot converts the CLI AI-credit total', () => {
+  assert.deepEqual(parseCopilotUsageSnapshot({ totalNanoAiu: 2_500_000_000, totalPremiumRequestCost: 1 }), { aiCredits: 2.5, premiumRequestCost: 1 });
+  assert.equal(parseCopilotUsageSnapshot('not json'), null);
 });
 test('copilotModel: auto default, DESIGN- uses designModel', () => {
   assert.equal(copilotModel({}, 'FIX-1'), 'auto');
@@ -105,7 +113,7 @@ test('fake failing Copilot dry run switches to the next account and retries exac
   assert.equal(isAllowanceFailure('HTTP 429: rate limit exceeded'), true);
   assert.equal(isAllowanceFailure('rate_limit_exceeded'), true);
   assert.equal(isAllowanceFailure('model returned invalid JSON'), false);
-  assert.deepEqual(result, { result: { code: 0, out: 'ok', ms: 1 }, switchedAccount: 'alex-two', switchError: null });
+  assert.deepEqual(result, { result: { code: 0, out: 'ok', ms: 1 }, attempts: [{ code: 1, out: 'Copilot premium requests exhausted', ms: 1 }, { code: 0, out: 'ok', ms: 1 }], switchedAccount: 'alex-two', switchError: null });
   assert.equal(runs, 2);
   assert.deepEqual(calls, ['same prompt', 'same prompt']);
   assert.match(logs[0], /switched account to alex-two.*retrying the same task once/);
@@ -140,4 +148,48 @@ test('staging commit records a completed task once on staging only', () => {
     assert.equal(git('log', '-1', '--format=%s'), 'feat(agent): TASK-1 staged task');
     assert.equal(git('status', '--porcelain'), '');
   } finally { fs.rmSync(repo, { recursive: true, force: true }); }
+});
+
+test('runner output is forwarded as child stdout and stderr arrive', async () => {
+  const child = new EventEmitter();
+  child.stdout = new PassThrough();
+  child.stderr = new PassThrough();
+  const forwarded = [];
+  const done = collectProcessOutput(child, Date.now(), (chunk) => forwarded.push(chunk));
+  child.stdout.write('first chunk\n');
+  child.stderr.write('second chunk\n');
+  child.emit('close', 0);
+  const result = await done;
+  assert.equal(result.out, 'first chunk\nsecond chunk\n');
+  assert.deepEqual(forwarded, ['first chunk\n', 'second chunk\n']);
+  assert.equal(result.code, 0);
+});
+
+test('Telegram task pings use the repository notifier stdin contract', async () => {
+  const child = new EventEmitter();
+  child.stdin = new PassThrough();
+  child.stdout = new PassThrough();
+  child.stderr = new PassThrough();
+  let input = '';
+  child.stdin.on('data', (chunk) => { input += chunk.toString(); });
+  const logs = [];
+  const errors = [];
+  const ping = sendTelegramPing(
+    { repoDir: 'C:\\repo' },
+    'Agent task started: TASK-1',
+    (_command, args, options) => {
+      assert.deepEqual(args, ['C:\\repo\\scripts\\notify-telegram.mjs', '--stdin']);
+      assert.equal(options.cwd, 'C:\\repo');
+      return child;
+    },
+    (line) => logs.push(line),
+    (line) => errors.push(line)
+  );
+  await new Promise((resolve) => setImmediate(resolve));
+  child.stdout.write('notify-telegram: sent (messageId 7)\n');
+  child.emit('close', 0);
+  assert.equal(await ping, true);
+  assert.deepEqual(JSON.parse(input), { type: 'plain', text: 'Agent task started: TASK-1' });
+  assert.match(logs[0], /sent \(messageId 7\)/);
+  assert.deepEqual(errors, []);
 });
