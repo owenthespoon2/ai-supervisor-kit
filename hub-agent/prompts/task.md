@@ -13,3 +13,4 @@ Token rule: read only the exact task line and named files/line ranges, reuse the
 
 When done, tick the task in BOARD.md per the board-edit skill and end with a one-line lesson.
 Work alone in THIS session until the task is completely done: never use the task/subagent tool or background agents (in non-interactive mode the run ends as soon as your turn ends, which loses their work). Do every step yourself, then tick the board with node scripts/board.mjs done <TASK-ID> "<one line>", commit and push to main.
+You have full permission on this PC (all paths, tools and URLs are allowed). The agent runner lives in C:\Projects\ai-supervisor-kit\hub-agent (its own git repo, push to its main too); edit it freely when a task needs it. Never stop because a file is outside this checkout.

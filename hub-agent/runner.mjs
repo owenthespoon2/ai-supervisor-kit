@@ -77,7 +77,7 @@ function runCopilot(cfg, model, prompt) {
   if (process.platform === 'win32') prompt = '"' + shellSafePrompt(prompt) + '"';
   return new Promise((resolve) => {
     const t0 = Date.now(); let out = '';
-    const p = spawn('copilot', ['-p', prompt, '--model', model, '--output-format', 'json', '--no-ask-user', '--allow-all-tools'], { cwd: cfg.repoDir, shell: process.platform === 'win32' });
+    const p = spawn('copilot', ['-p', prompt, '--model', model, '--output-format', 'json', '--no-ask-user', '--allow-all'], { cwd: cfg.repoDir, shell: process.platform === 'win32' });
     p.stdout.on('data', (d) => (out += d)); p.stderr.on('data', () => {});
     p.on('close', (code) => resolve({ code, out, ms: Date.now() - t0 }));
     p.on('error', () => resolve({ code: -1, out, ms: Date.now() - t0 }));
@@ -138,7 +138,7 @@ export async function main(argv) {
       console.log(`DRY RUN (no model called)\ntask: ${task.id} (BOARD.md line ${task.lineNo})\nprovider/model: ${cfg.provider} / ${model}`);
       console.log(`estimated cost: ~${Math.round(estNext)} yen (avg of ${runs.length} past runs, default 100); spent day ${Math.round(day)} / total ${Math.round(total)}; caps ${JSON.stringify(cfg.caps)}`);
       console.log(`peak now: ${isPeak(new Date())}; decision: ${d.action}${d.reason ? ' - ' + d.reason : ''}`);
-      console.log(`command: ${cfg.provider === 'copilot-cli' ? `copilot -p "<prompt>" --model ${model} --output-format json --no-ask-user --allow-all-tools` : `opencode --standalone run --format json --auto -m ${model} "<prompt>"`}\n--- prompt ---\n${prompt}`);
+      console.log(`command: ${cfg.provider === 'copilot-cli' ? `copilot -p "<prompt>" --model ${model} --output-format json --no-ask-user --allow-all` : `opencode --standalone run --format json --auto -m ${model} "<prompt>"`}\n--- prompt ---\n${prompt}`);
       return 0;
     }
     if (d.action === 'pause') { writeState(stateDir, { status: 'paused', task: task.id, reason: d.reason, yen: { total, day } }); console.log('paused:', d.reason); return 0; }
