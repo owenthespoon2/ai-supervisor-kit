@@ -2,7 +2,7 @@
 // hub-agent runner: one fresh `opencode run` session per BOARD task.
 import fs from 'node:fs';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { costUsd } from './pricing.mjs';
 import { isPeak } from './schedule.mjs';
@@ -78,18 +78,86 @@ function runCopilot(cfg, model, prompt) {
   return new Promise((resolve) => {
     const t0 = Date.now(); let out = '';
     const p = spawn('copilot', ['-p', prompt, '--model', model, '--output-format', 'json', '--no-ask-user', '--allow-all'], { cwd: cfg.repoDir, shell: process.platform === 'win32' });
-    p.stdout.on('data', (d) => (out += d)); p.stderr.on('data', () => {});
+    p.stdout.on('data', (d) => (out += d)); p.stderr.on('data', (d) => (out += d));
     p.on('close', (code) => resolve({ code, out, ms: Date.now() - t0 }));
     p.on('error', () => resolve({ code: -1, out, ms: Date.now() - t0 }));
   });
 }
 
 const readJson = (p, d) => { try { return JSON.parse(fs.readFileSync(p, 'utf8')); } catch { return d; } };
-const writeState = (dir, s) => fs.writeFileSync(path.join(dir, 'state.json'), JSON.stringify({ ...s, updated: new Date().toISOString() }, null, 2));
+const writeState = (dir, s) => fs.writeFileSync(path.join(dir, 'state.json'), JSON.stringify({ ...s, pid: process.pid, updated: new Date().toISOString() }, null, 2));
 
 /** cmd.exe-safe one-line prompt (Windows spawn uses a shell): no newlines, no & | < > ^ " % characters. */
 export function shellSafePrompt(prompt) {
   return String(prompt).replace(/\r?\n+/g, ' ').replace(/[&|<>^"%]/g, ' ').replace(/\s{2,}/g, ' ').trim();
+}
+
+export function isAllowanceFailure(text) {
+  return /\b(?:allowance|quota|rate[\s_-]?limit(?:[_-][a-z]+)*|too many requests|usage limit|premium requests? (?:are )?(?:exhausted|used up|exceeded))\b/i.test(String(text));
+}
+
+export async function runCopilotWithFallback(cfg, model, prompt, run = runCopilot, request = fetch, log = console.log) {
+  const first = await run(cfg, model, prompt);
+  if (first.code === 0 || !isAllowanceFailure(first.out)) return { result: first, switchedAccount: null, switchError: null };
+  const endpoint = cfg.accountsApiUrl || 'http://127.0.0.1:5180/api/ai/agent';
+  try {
+    const accountsResponse = await request(`${endpoint}?accounts=1`);
+    if (!accountsResponse.ok) throw new Error(`Account list returned HTTP ${accountsResponse.status}.`);
+    const accountsData = await accountsResponse.json();
+    const accounts = Array.isArray(accountsData?.accounts) ? accountsData.accounts : [];
+    if (accounts.length < 2) throw new Error('No other signed-in Copilot account is available.');
+    const active = accounts.findIndex((account) => account.active);
+    if (active < 0) throw new Error('The active signed-in Copilot account could not be identified.');
+    const next = accounts[(active + 1 + accounts.length) % accounts.length];
+    if (!next?.login) throw new Error('The next signed-in Copilot account is invalid.');
+    const switched = await request(endpoint, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ action: 'accountsSwitch', login: next.login })
+    });
+    if (!switched.ok) throw new Error(`Copilot account switch returned HTTP ${switched.status}.`);
+    const switchData = await switched.json();
+    if (!Array.isArray(switchData?.accounts) || !switchData.accounts.some((account) => account.login === next.login && account.active)) {
+      throw new Error('Copilot account switch was not confirmed.');
+    }
+    log(`Copilot allowance failure; switched account to ${next.login}; retrying the same task once.`);
+    return { result: await run(cfg, model, prompt), switchedAccount: next.login, switchError: null };
+  } catch (error) {
+    return { result: first, switchedAccount: null, switchError: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+export function blockStillOpenTask(repoDir, taskId, reason) {
+  if (!taskId) return false;
+  const file = path.join(repoDir, 'BOARD.md');
+  const text = fs.readFileSync(file, 'utf8');
+  const escaped = taskId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const re = new RegExp(`^(\\s*- )\\[ \\]( \\*\\*${escaped}(?:\\s|\\*|:)[^\\r\\n]*)$`, 'gm');
+  const matches = [...text.matchAll(re)];
+  if (matches.length !== 1) return false;
+  const cleanReason = String(reason).replace(/[\r\n]+/g, ' ').replace(/\s{2,}/g, ' ').trim().slice(0, 180);
+  fs.writeFileSync(file, text.replace(re, (_line, prefix, rest) => `${prefix}[!]${rest} (blocked: ${cleanReason})`));
+  return true;
+}
+
+export function commitStagedTask(repoDir, taskId) {
+  const branch = execFileSync('git', ['branch', '--show-current'], { cwd: repoDir, encoding: 'utf8' }).trim();
+  if (branch !== 'staging') throw new Error(`Refusing to commit overnight work on branch "${branch}", not staging.`);
+  execFileSync('git', ['add', '-A'], { cwd: repoDir, stdio: 'ignore' });
+  const changed = execFileSync('git', ['diff', '--cached', '--name-only'], { cwd: repoDir, encoding: 'utf8' }).trim();
+  if (!changed) throw new Error(`Task ${taskId || 'unknown'} finished without a staged change to commit.`);
+  execFileSync('git', ['commit', '-m', `feat(agent): ${taskId || 'task'} staged task`, '-m', 'Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>'], { cwd: repoDir, stdio: 'ignore' });
+  return execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoDir, encoding: 'utf8' }).trim();
+}
+
+async function captureReview(cfg, commit) {
+  const endpoint = cfg.reviewApiUrl || 'http://127.0.0.1:5173/api/ai/agent';
+  const response = await fetch(endpoint, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ action: 'captureReview', commit })
+  });
+  if (!response.ok) throw new Error(`Screenshot capture returned HTTP ${response.status}.`);
 }
 
 function runOpenCode(cfg, model, prompt) {
@@ -97,7 +165,7 @@ function runOpenCode(cfg, model, prompt) {
   return new Promise((resolve) => {
     const t0 = Date.now(); let out = '';
     const p = spawn('opencode', ['--standalone', 'run', '--format', 'json', '--auto', '-m', model, prompt], { cwd: cfg.repoDir, shell: process.platform === 'win32' });
-    p.stdout.on('data', (d) => (out += d)); p.stderr.on('data', (d) => (out += ''));
+    p.stdout.on('data', (d) => (out += d)); p.stderr.on('data', (d) => (out += d));
     p.on('close', (code) => resolve({ code, out, ms: Date.now() - t0 }));
     p.on('error', () => resolve({ code: -1, out, ms: Date.now() - t0 }));
   });
@@ -128,6 +196,7 @@ export async function main(argv) {
     const board = fs.readFileSync(path.join(cfg.repoDir, 'BOARD.md'), 'utf8');
     const task = pickTask(board);
     if (!task) { writeState(stateDir, { status: 'idle', reason: 'no open task', yen: { total, day } }); console.log('no open task'); return 0; }
+    if (!task.id && !args.dryRun) { writeState(stateDir, { status: 'halted', reason: 'open BOARD task has no task ID', yen: { total, day } }); console.error('open BOARD task has no task ID'); return 1; }
     const prompt = buildPrompt(tpl, cfg.repoDir, task.line);
     const isCli = cfg.provider === 'copilot-cli';
     const model = isCli ? copilotModel(cfg, task.id) : cfg.model;
@@ -143,15 +212,74 @@ export async function main(argv) {
     }
     if (d.action === 'pause') { writeState(stateDir, { status: 'paused', task: task.id, reason: d.reason, yen: { total, day } }); console.log('paused:', d.reason); return 0; }
 
+    try {
+      const branch = execFileSync('git', ['branch', '--show-current'], { cwd: cfg.repoDir, encoding: 'utf8' }).trim();
+      const dirty = execFileSync('git', ['status', '--porcelain'], { cwd: cfg.repoDir, encoding: 'utf8' }).trim();
+      if (branch !== 'staging' || dirty) {
+        const reason = branch !== 'staging' ? `refusing overnight work on branch "${branch}", not staging` : 'staging worktree is not clean';
+        writeState(stateDir, { status: 'halted', task: task.id, reason, yen: { total, day } });
+        console.error(reason);
+        return 1;
+      }
+    } catch (error) {
+      const reason = `could not verify the staging worktree: ${error instanceof Error ? error.message : String(error)}`;
+      writeState(stateDir, { status: 'halted', task: task.id, reason, yen: { total, day } });
+      console.error(reason);
+      return 1;
+    }
+
     writeState(stateDir, { status: 'running', task: task.id, step: 'opencode session', provider: cfg.provider, model, yen: { total, day } });
-    const r = isCli ? await runCopilot(cfg, model, prompt) : await runOpenCode(cfg, model, prompt);
+    let r;
+    let accountSwitch = null;
+    if (isCli) {
+      const attempt = await runCopilotWithFallback(cfg, model, prompt);
+      r = attempt.result;
+      accountSwitch = attempt.switchedAccount;
+      if (attempt.switchError) console.error(`Copilot account switch was not completed: ${attempt.switchError}`);
+    } else r = await runOpenCode(cfg, model, prompt);
     const cu = isCli ? parseCopilotUsage(r.out) : null;
     const u = isCli ? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, steps: 0, lesson: 'Read only the task line and named files; report the exact diff and smallest check.' } : parseUsage(r.out);
     const yen = isCli ? 0 : costUsd({ provider: cfg.provider, input: u.input, output: u.output, cacheRead: u.cacheRead, offPeak: !isPeak(new Date()) }) * (cfg.yenPerUsd || 150);
-    const ok = r.code === 0 && !fs.readFileSync(path.join(cfg.repoDir, 'BOARD.md'), 'utf8').includes(task.line);
+    let boardAfter = fs.readFileSync(path.join(cfg.repoDir, 'BOARD.md'), 'utf8');
+    let blocked = false;
+    const escapedTaskId = task.id?.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const remainsOpen = task.id
+      ? new RegExp(`^\\s*- \\[ \\] \\*\\*${escapedTaskId}(?:\\s|\\*|:)`, 'm').test(boardAfter)
+      : boardAfter.includes(task.line);
+    if (r.code === 0 && remainsOpen) {
+      blocked = blockStillOpenTask(cfg.repoDir, task.id, 'run ended ok but the task is still open on the board');
+      if (!blocked) {
+        const reason = `task ${task.id || '(unknown)'} remained open and could not be marked blocked safely`;
+        writeState(stateDir, { status: 'halted', task: task.id, reason, yen: { total, day } });
+        console.error(reason);
+        return 1;
+      }
+      console.log(`blocked ${task.id}: run ended ok but the task is still open on the board`);
+      boardAfter = fs.readFileSync(path.join(cfg.repoDir, 'BOARD.md'), 'utf8');
+    }
+    const ok = r.code === 0 && !blocked && !remainsOpen;
     total += yen; day += yen;
-    fs.appendFileSync(runsFile, JSON.stringify({ ts: new Date().toISOString(), task: task.id, provider: cfg.provider, model: cu?.model || model, premiumRequests: cu ? cu.premiumRequests : undefined, tokens: { in: u.input, out: u.output, cacheRead: u.cacheRead, cacheWrite: u.cacheWrite }, yen: Math.round(yen * 100) / 100, requests: cfg.provider === 'copilot' ? Math.max(1, u.steps) : undefined, durationMs: r.ms, result: ok ? 'done' : 'fail', lesson: u.lesson }) + '\n');
-    if (breaker.record(ok)) { writeState(stateDir, { status: 'halted', task: task.id, reason: `${breaker.fails} failures in a row`, yen: { total, day } }); console.log('breaker halted'); return 1; }
+    let commit = null;
+    if (r.code === 0 && (ok || blocked)) {
+      try {
+        commit = commitStagedTask(cfg.repoDir, task.id);
+        console.log(`staged commit: ${commit}`);
+        try { await captureReview(cfg, commit); }
+        catch (error) {
+          const reason = `review screenshot capture failed: ${error instanceof Error ? error.message : String(error)}`;
+          writeState(stateDir, { status: 'halted', task: task.id, commit, reason, yen: { total, day } });
+          console.error(`${reason} (${commit})`);
+          return 1;
+        }
+      } catch (error) {
+        const reason = `staging commit failed: ${error instanceof Error ? error.message : String(error)}`;
+        writeState(stateDir, { status: 'halted', task: task.id, reason, yen: { total, day } });
+        console.error(reason);
+        return 1;
+      }
+    }
+    fs.appendFileSync(runsFile, JSON.stringify({ ts: new Date().toISOString(), task: task.id, provider: cfg.provider, model: cu?.model || model, premiumRequests: cu ? cu.premiumRequests : undefined, accountSwitch, commit, tokens: { in: u.input, out: u.output, cacheRead: u.cacheRead, cacheWrite: u.cacheWrite }, yen: Math.round(yen * 100) / 100, requests: cfg.provider === 'copilot' ? Math.max(1, u.steps) : undefined, durationMs: r.ms, result: ok ? 'done' : blocked ? 'blocked' : 'fail', lesson: u.lesson }) + '\n');
+    if (breaker.record(r.code === 0)) { writeState(stateDir, { status: 'halted', task: task.id, reason: `${breaker.fails} failures in a row`, yen: { total, day } }); console.log('breaker halted'); return 1; }
   }
 }
 

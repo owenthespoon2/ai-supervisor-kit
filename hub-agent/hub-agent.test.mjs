@@ -1,5 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 import { costUsd, costYen } from './pricing.mjs';
 import { isPeak } from './schedule.mjs';
 import { decide } from './caps.mjs';
@@ -53,7 +57,7 @@ test('breaker', () => {
   assert.equal(b.record(false), true);
 });
 
-import { parseUsage, buildPrompt, parseArgs } from './runner.mjs';
+import { parseUsage, buildPrompt, parseArgs, isAllowanceFailure, runCopilotWithFallback, blockStillOpenTask, commitStagedTask } from './runner.mjs';
 test('runner helpers', () => {
   const out = '{"type":"step_finish","part":{"type":"step-finish","tokens":{"input":100,"output":50,"cache":{"read":10,"write":5}}}}\nnoise\n{"type":"text","part":{"type":"text","text":"x\\nlesson here"}}';
   const u = parseUsage(out);
@@ -81,4 +85,59 @@ test('copilotModel: auto default, DESIGN- uses designModel', () => {
   assert.equal(copilotModel({}, 'FIX-1'), 'auto');
   assert.equal(copilotModel({}, 'DESIGN-X-1'), 'gpt-6-luna');
   assert.equal(copilotModel({ designModel: 'm2' }, 'DESIGN-X-1'), 'm2');
+});
+
+test('fake failing Copilot dry run switches to the next account and retries exactly once', async () => {
+  let runs = 0;
+  const calls = [];
+  const logs = [];
+  const run = async (_cfg, _model, prompt) => {
+    calls.push(prompt);
+    runs++;
+    return runs === 1 ? { code: 1, out: 'Copilot premium requests exhausted', ms: 1 } : { code: 0, out: 'ok', ms: 1 };
+  };
+  const request = async (url, options) => {
+    if (url.endsWith('?accounts=1')) return { ok: true, json: async () => ({ accounts: [{ login: 'alex-one', active: true }, { login: 'alex-two', active: false }] }) };
+    assert.equal(JSON.parse(options.body).login, 'alex-two');
+    return { ok: true, json: async () => ({ accounts: [{ login: 'alex-one', active: false }, { login: 'alex-two', active: true }] }) };
+  };
+  const result = await runCopilotWithFallback({ accountsApiUrl: 'http://fake/api' }, 'auto', 'same prompt', run, request, (line) => logs.push(line));
+  assert.equal(isAllowanceFailure('HTTP 429: rate limit exceeded'), true);
+  assert.equal(isAllowanceFailure('rate_limit_exceeded'), true);
+  assert.equal(isAllowanceFailure('model returned invalid JSON'), false);
+  assert.deepEqual(result, { result: { code: 0, out: 'ok', ms: 1 }, switchedAccount: 'alex-two', switchError: null });
+  assert.equal(runs, 2);
+  assert.deepEqual(calls, ['same prompt', 'same prompt']);
+  assert.match(logs[0], /switched account to alex-two.*retrying the same task once/);
+});
+
+test('same-task guard changes exactly one still-open board line into a blocked line', () => {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-agent-board-'));
+  try {
+    fs.writeFileSync(path.join(repo, 'BOARD.md'), '- [ ] **TASK-1:** Do it\n- [ ] **TASK-2:** Later\n');
+    assert.equal(blockStillOpenTask(repo, 'TASK-1', 'runner said ok but line remains'), true);
+    const board = fs.readFileSync(path.join(repo, 'BOARD.md'), 'utf8');
+    assert.match(board, /^- \[!\] \*\*TASK-1:\*\* Do it \(blocked: runner said ok but line remains\)/m);
+    assert.equal(blockStillOpenTask(repo, 'MISSING', 'not found'), false);
+  } finally { fs.rmSync(repo, { recursive: true, force: true }); }
+});
+
+test('staging commit records a completed task once on staging only', () => {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-agent-commit-'));
+  const git = (...args) => execFileSync('git', args, { cwd: repo, encoding: 'utf8' }).trim();
+  try {
+    git('init');
+    git('branch', '-M', 'staging');
+    git('config', 'user.name', 'Alex');
+    git('config', 'user.email', 'alex@example.test');
+    fs.writeFileSync(path.join(repo, 'fixture.txt'), 'before\n');
+    git('add', '-A');
+    git('commit', '-m', 'fixture base');
+    fs.writeFileSync(path.join(repo, 'fixture.txt'), 'after\n');
+    const commit = commitStagedTask(repo, 'TASK-1');
+    assert.match(commit, /^[0-9a-f]{40,64}$/);
+    assert.equal(git('branch', '--show-current'), 'staging');
+    assert.equal(git('log', '-1', '--format=%s'), 'feat(agent): TASK-1 staged task');
+    assert.equal(git('status', '--porcelain'), '');
+  } finally { fs.rmSync(repo, { recursive: true, force: true }); }
 });
