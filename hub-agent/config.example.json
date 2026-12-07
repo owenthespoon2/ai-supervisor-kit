@@ -1,0 +1,12 @@
+{
+  "provider": "deepseek",
+  "model": "deepseek/deepseek-v4-pro",
+  "smallModel": "deepseek/deepseek-v4.1-flash",
+  "caps": { "perTask": 300, "perDay": 800, "total": 3000 },
+  "offPeakOnly": true,
+  "yenPerUsd": 150,
+  "repoDir": "C:/Projects/spoon-archive/spoon-archive",
+  "maxFails": 3,
+  "stateDir": "./state",
+  "_notes": "provider: deepseek | copilot (copilot model e.g. github-copilot/gpt-5, yen 0, requests counted). caps in yen. Hub will own the live copy; runner re-reads it before every step."
+}
