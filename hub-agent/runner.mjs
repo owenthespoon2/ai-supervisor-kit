@@ -60,7 +60,7 @@ function runOpenCode(cfg, model, prompt) {
   if (process.platform === 'win32') prompt = '"' + shellSafePrompt(prompt) + '"';
   return new Promise((resolve) => {
     const t0 = Date.now(); let out = '';
-    const p = spawn('opencode', ['run', '--format', 'json', '--auto', '-m', model, prompt], { cwd: cfg.repoDir, shell: process.platform === 'win32' });
+    const p = spawn('opencode', ['--standalone', 'run', '--format', 'json', '--auto', '-m', model, prompt], { cwd: cfg.repoDir, shell: process.platform === 'win32' });
     p.stdout.on('data', (d) => (out += d)); p.stderr.on('data', (d) => (out += ''));
     p.on('close', (code) => resolve({ code, out, ms: Date.now() - t0 }));
     p.on('error', () => resolve({ code: -1, out, ms: Date.now() - t0 }));
