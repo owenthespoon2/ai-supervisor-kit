@@ -1,4 +1,4 @@
-const SKIP = [/\(confirm\)/i, /\[OWEN REVIEW\]/i, /\[NEEDS OWEN\]/i, /\[!\]/];
+const SKIP = [/\(confirm\)/i, /\[OWEN REVIEW/i, /\[NEEDS OWEN/i, /\[!\]/, /\[plan first\]/i];
 export function pickTask(text) {
   const lines = text.split(/\r?\n/);
   for (let i = 0; i < lines.length; i++) {

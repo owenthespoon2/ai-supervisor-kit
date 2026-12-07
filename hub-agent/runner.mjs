@@ -138,7 +138,7 @@ export async function main(argv) {
       console.log(`DRY RUN (no model called)\ntask: ${task.id} (BOARD.md line ${task.lineNo})\nprovider/model: ${cfg.provider} / ${model}`);
       console.log(`estimated cost: ~${Math.round(estNext)} yen (avg of ${runs.length} past runs, default 100); spent day ${Math.round(day)} / total ${Math.round(total)}; caps ${JSON.stringify(cfg.caps)}`);
       console.log(`peak now: ${isPeak(new Date())}; decision: ${d.action}${d.reason ? ' - ' + d.reason : ''}`);
-      console.log(`command: opencode run --format json --auto -m ${model} "<prompt>"\n--- prompt ---\n${prompt}`);
+      console.log(`command: ${cfg.provider === 'copilot-cli' ? `copilot -p "<prompt>" --model ${model} --output-format json --no-ask-user --allow-all-tools` : `opencode --standalone run --format json --auto -m ${model} "<prompt>"`}\n--- prompt ---\n${prompt}`);
       return 0;
     }
     if (d.action === 'pause') { writeState(stateDir, { status: 'paused', task: task.id, reason: d.reason, yen: { total, day } }); console.log('paused:', d.reason); return 0; }
