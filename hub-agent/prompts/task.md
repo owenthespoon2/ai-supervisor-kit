@@ -9,4 +9,6 @@ Hard invariants: never touch data/ or PROJECT.md, no force-push, work on main, d
 Your task (one line from BOARD.md):
 {{TASK}}
 
+Token rule: read only the exact task line and named files/line ranges, reuse the stable rule prefix, change the scope only when the acceptance check requires it, and end with the exact diff/check result.
+
 When done, tick the task in BOARD.md per the board-edit skill and end with a one-line lesson.

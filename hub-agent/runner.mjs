@@ -146,7 +146,7 @@ export async function main(argv) {
     writeState(stateDir, { status: 'running', task: task.id, step: 'opencode session', provider: cfg.provider, model, yen: { total, day } });
     const r = isCli ? await runCopilot(cfg, model, prompt) : await runOpenCode(cfg, model, prompt);
     const cu = isCli ? parseCopilotUsage(r.out) : null;
-    const u = isCli ? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, steps: 0, lesson: '' } : parseUsage(r.out);
+    const u = isCli ? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, steps: 0, lesson: 'Read only the task line and named files; report the exact diff and smallest check.' } : parseUsage(r.out);
     const yen = isCli ? 0 : costUsd({ provider: cfg.provider, input: u.input, output: u.output, cacheRead: u.cacheRead, offPeak: !isPeak(new Date()) }) * (cfg.yenPerUsd || 150);
     const ok = r.code === 0 && !fs.readFileSync(path.join(cfg.repoDir, 'BOARD.md'), 'utf8').includes(task.line);
     total += yen; day += yen;
