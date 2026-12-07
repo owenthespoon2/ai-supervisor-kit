@@ -12,3 +12,4 @@ Your task (one line from BOARD.md):
 Token rule: read only the exact task line and named files/line ranges, reuse the stable rule prefix, change the scope only when the acceptance check requires it, and end with the exact diff/check result.
 
 When done, tick the task in BOARD.md per the board-edit skill and end with a one-line lesson.
+Work alone in THIS session until the task is completely done: never use the task/subagent tool or background agents (in non-interactive mode the run ends as soon as your turn ends, which loses their work). Do every step yourself, then tick the board with node scripts/board.mjs done <TASK-ID> "<one line>", commit and push to main.
