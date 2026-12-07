@@ -61,3 +61,8 @@ test('runner helpers', () => {
   assert.match(buildPrompt('{{REPO}}|{{TASK}}', 'R', ' T '), /^R\|T$/);
   assert.equal(parseArgs(['--dry-run', '--config', 'c']).dryRun, true);
 });
+
+import { shellSafePrompt } from './runner.mjs';
+test('shellSafePrompt makes a one-line cmd-safe prompt', () => {
+  assert.equal(shellSafePrompt('Do A & B\n| "x" <y> 50%^'), 'Do A B x y 50');
+});

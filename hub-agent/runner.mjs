@@ -51,7 +51,13 @@ export function parseUsage(out) {
 const readJson = (p, d) => { try { return JSON.parse(fs.readFileSync(p, 'utf8')); } catch { return d; } };
 const writeState = (dir, s) => fs.writeFileSync(path.join(dir, 'state.json'), JSON.stringify({ ...s, updated: new Date().toISOString() }, null, 2));
 
+/** cmd.exe-safe one-line prompt (Windows spawn uses a shell): no newlines, no & | < > ^ " % characters. */
+export function shellSafePrompt(prompt) {
+  return String(prompt).replace(/\r?\n+/g, ' ').replace(/[&|<>^"%]/g, ' ').replace(/\s{2,}/g, ' ').trim();
+}
+
 function runOpenCode(cfg, model, prompt) {
+  if (process.platform === 'win32') prompt = '"' + shellSafePrompt(prompt) + '"';
   return new Promise((resolve) => {
     const t0 = Date.now(); let out = '';
     const p = spawn('opencode', ['run', '--format', 'json', '--auto', '-m', model, prompt], { cwd: cfg.repoDir, shell: process.platform === 'win32' });
