@@ -15,5 +15,6 @@ Not done / verify next:
 
 ## Copilot route (8 Dec)
 - OpenCode's GitHub Copilot route FAILS: Fusion is first-party only. Use provider `copilot-cli` (GitHub Copilot CLI 1.0.122, signed in): runs `copilot -p "<prompt>" --model <auto|gpt-6-luna|...> --output-format json --no-ask-user --allow-all-tools` in repoDir.
+- Windows runner child processes use `windowsHide`; task delivery uses `git apply --cached --3way` so non-overlapping edits on `main` can be preserved. Real conflicts remain halted with the staged task commit intact.
 - Default model `auto`; tasks whose id starts with `DESIGN-` use config `designModel` (default `gpt-6-luna`). The CLI has `view` and `powershell` tools so design tasks can screenshot and self-check.
 - parseCopilotUsage reads the JSONL: last line is the `result` event (premiumRequests, codeChanges); assistant events carry `model`. runs.jsonl records `premiumRequests` and `model`; yen = 0. Tested with a fixture only, no real call yet.

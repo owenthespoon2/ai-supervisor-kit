@@ -120,7 +120,7 @@ function runCopilot(cfg, model, prompt) {
   const usageFile = path.join(usageDir, `copilot-usage-${sessionId}.json`);
   cfg.onCopilotSession?.(sessionId);
   const t0 = Date.now();
-  const p = spawn('copilot', ['-p', prompt, '--model', model, '--session-id', sessionId, '--usage-output-file', usageFile, '--output-format', 'json', '--no-ask-user', '--allow-all'], { cwd: cfg.repoDir, shell: process.platform === 'win32' });
+  const p = spawn('copilot', ['-p', prompt, '--model', model, '--session-id', sessionId, '--usage-output-file', usageFile, '--output-format', 'json', '--no-ask-user', '--allow-all'], { cwd: cfg.repoDir, shell: process.platform === 'win32', windowsHide: true });
   return collectProcessOutput(p, t0).then((result) => ({ ...result, sessionId, usageFile }));
 }
 
@@ -314,7 +314,7 @@ export function deliverStagedTaskToMain(repoDir, taskCommit, taskId, stateDir, d
     const patch = execFileSync('git', ['diff', '--binary', `${taskCommit}^`, taskCommit], {
       cwd: repoDir, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024
     });
-    if (patch.trim()) execFileSync('git', ['apply', '--cached'], { cwd: deliveryRepoDir, env, input: patch, stdio: 'pipe' });
+    if (patch.trim()) execFileSync('git', ['apply', '--cached', '--3way'], { cwd: deliveryRepoDir, env, input: patch, stdio: 'pipe' });
 
     const board = git(deliveryRepoDir, ['show', ':BOARD.md'], { env });
     const updatedBoard = markBoardTaskDone(board, taskId);
@@ -394,7 +394,7 @@ export async function captureReviewBestEffort(capture, log = console.error) {
 function runOpenCode(cfg, model, prompt) {
   if (process.platform === 'win32') prompt = '"' + shellSafePrompt(prompt) + '"';
   const t0 = Date.now();
-  const p = spawn('opencode', ['--standalone', 'run', '--format', 'json', '--auto', '-m', model, prompt], { cwd: cfg.repoDir, shell: process.platform === 'win32' });
+  const p = spawn('opencode', ['--standalone', 'run', '--format', 'json', '--auto', '-m', model, prompt], { cwd: cfg.repoDir, shell: process.platform === 'win32', windowsHide: true });
   return collectProcessOutput(p, t0);
 }
 

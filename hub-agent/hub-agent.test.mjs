@@ -313,7 +313,7 @@ test('a failed required test stops the check sequence before type-check or deliv
   assert.equal(calls.length, 2);
 });
 
-function initDeliveryFixture(conflict = false) {
+function initDeliveryFixture(conflict = false, contextual = false) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-agent-delivery-'));
   const origin = path.join(root, 'origin.git');
   const seed = path.join(root, 'seed');
@@ -328,7 +328,14 @@ function initDeliveryFixture(conflict = false) {
   configUser(seed);
   gitAt(seed, 'remote', 'add', 'origin', origin);
   fs.writeFileSync(path.join(seed, 'BOARD.md'), '- [ ] **TASK-1:** Update fixture\n');
-  fs.writeFileSync(path.join(seed, 'shared.txt'), 'stable\nbase\n');
+  const sharedBase = contextual ? '## Usage\n\n6. Existing rule.\n\n## Reading\n' : 'stable\nbase\n';
+  const taskShared = contextual
+    ? '## Usage\n\n6. Existing rule.\n7. Task rule.\n\n## Reading\n'
+    : 'stable\ntask change\n';
+  const remoteShared = contextual
+    ? '## Usage\n\n6. Existing rule.\n\n## Agent run records\n\n- Main-only section.\n\n## Reading\n'
+    : 'stable\nremote\n';
+  fs.writeFileSync(path.join(seed, 'shared.txt'), sharedBase);
   gitAt(seed, 'add', '-A');
   gitAt(seed, 'commit', '-m', 'fixture base');
   gitAt(seed, 'push', '-u', 'origin', 'main');
@@ -338,13 +345,13 @@ function initDeliveryFixture(conflict = false) {
   fs.writeFileSync(path.join(stage, 'pending-review.txt'), 'must not reach main\n');
   gitAt(stage, 'add', 'pending-review.txt');
   gitAt(stage, 'commit', '-m', 'historical pending review');
-  if (conflict) {
-    fs.writeFileSync(path.join(seed, 'shared.txt'), 'stable\nremote\n');
+  if (conflict || contextual) {
+    fs.writeFileSync(path.join(seed, 'shared.txt'), remoteShared);
     gitAt(seed, 'add', 'shared.txt');
     gitAt(seed, 'commit', '-m', 'concurrent main update');
     gitAt(seed, 'push', 'origin', 'main');
   }
-  fs.writeFileSync(path.join(stage, 'shared.txt'), 'stable\ntask change\n');
+  fs.writeFileSync(path.join(stage, 'shared.txt'), taskShared);
   gitAt(stage, 'add', 'shared.txt');
   gitAt(stage, 'commit', '-m', 'feat(agent): TASK-1 staged task');
   return { root, origin, stage, seed, gitAt, taskCommit: gitAt(stage, 'rev-parse', 'HEAD') };
@@ -376,6 +383,17 @@ test('delivery pushes one task-only commit to main, excluding older staging revi
     const state = JSON.parse(fs.readFileSync(path.join(stateDir, 'state.json'), 'utf8'));
     assert.equal(state.deliveryCommit, delivered);
     assert.equal(state.deliveryPending, true);
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test('delivery three-way merges a task change beside a new main section', () => {
+  const f = initDeliveryFixture(false, true);
+  try {
+    deliverStagedTaskToMain(f.stage, f.taskCommit, 'TASK-1', null, f.seed);
+    const mainText = f.gitAt(f.origin, '--git-dir', f.origin, 'show', 'main:shared.txt');
+    assert.match(mainText, /7\. Task rule\./);
+    assert.match(mainText, /## Agent run records/);
+    assert.match(mainText, /## Reading/);
   } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
 });
 
