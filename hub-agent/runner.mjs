@@ -340,10 +340,10 @@ export function deliverStagedTaskToMain(repoDir, taskCommit, taskId, stateDir, d
     } catch { /* The pending commit is not on main; rebuild against the latest main tip. */ }
   }
 
-  if (git(repoDir, ['rev-parse', 'HEAD']) !== taskCommit) throw new Error('The task commit is no longer the staging HEAD.');
   if (git(repoDir, ['status', '--porcelain'])) throw new Error('The staging checkout must be clean before delivery.');
   const alreadyDelivered = findDeliveredTaskCommit(repoDir, deliveryRepoDir, base, taskCommit, taskId);
   if (alreadyDelivered) return alreadyDelivered;
+  if (git(repoDir, ['rev-parse', 'HEAD']) !== taskCommit) throw new Error('The task commit is no longer the staging HEAD.');
 
   const indexFile = path.join(os.tmpdir(), `hub-agent-index-${randomUUID()}`);
   const env = { ...process.env, GIT_INDEX_FILE: indexFile };
