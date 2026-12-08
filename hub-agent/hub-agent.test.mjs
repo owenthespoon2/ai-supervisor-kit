@@ -46,6 +46,7 @@ test('pick-task', () => {
     '- [ ] **B-2 [OWEN REVIEW]:** x',
     '- [ ] **B-3 [NEEDS OWEN]:** x',
     '- [ ] **B-4** [!] x',
+    '- [ ] **B-5:** STOP FOR REVIEW',
     '- [ ] **C-1 [model:sonnet]:** go',
     '- [ ] **C-2:** later',
   ].join('\n');
@@ -65,7 +66,7 @@ test('breaker', () => {
   assert.equal(b.record(false), true);
 });
 
-import { parseUsage, buildPrompt, parseArgs, isAllowanceFailure, readCopilotSessionErrors, runCopilotWithFallback, blockStillOpenTask, commitStagedTask, collectProcessOutput, sendTelegramPing, captureReviewBestEffort, validateStagingWorktree, writeState, deliverStagedTaskToMain, runRequiredTaskChecks, boardTaskIsDone } from './runner.mjs';
+import { parseUsage, buildPrompt, parseArgs, isAllowanceFailure, readCopilotSessionErrors, runCopilotWithFallback, blockStillOpenTask, commitStagedTask, collectProcessOutput, sendTelegramPing, captureReviewBestEffort, validateStagingWorktree, writeState, recordPreflightFailure, deliverStagedTaskToMain, runRequiredTaskChecks, boardTaskIsDone } from './runner.mjs';
 test('runner helpers', () => {
   const out = '{"type":"step_finish","part":{"type":"step-finish","tokens":{"input":100,"output":50,"cache":{"read":10,"write":5}}}}\nnoise\n{"type":"text","part":{"type":"text","text":"x\\nlesson here"}}';
   const u = parseUsage(out);
@@ -94,6 +95,23 @@ test('halted state persists the task failure stage, exit code and stderr tail', 
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
+test('preflight failures are persisted in state and run history', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-agent-preflight-'));
+  try {
+    const runsFile = path.join(dir, 'runs.jsonl');
+    const reason = 'staging worktree is not clean:\nM  BOARD.md';
+    recordPreflightFailure(dir, runsFile, 'TASK-1', { provider: 'copilot-cli', model: 'auto' }, reason);
+    const state = JSON.parse(fs.readFileSync(path.join(dir, 'state.json'), 'utf8'));
+    const run = JSON.parse(fs.readFileSync(runsFile, 'utf8').trim());
+    assert.equal(state.status, 'halted');
+    assert.equal(state.failure.stage, 'preflight');
+    assert.equal(state.failure.stderr, reason);
+    assert.equal(run.result, 'preflight-failed');
+    assert.equal(run.task, 'TASK-1');
+    assert.equal(run.failureStage, 'preflight');
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('dirty staging changes resume only for the exact interrupted task', () => {
   const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-agent-resume-'));
   const git = (...args) => execFileSync('git', args, { cwd: repo, stdio: 'ignore' });
@@ -108,7 +126,7 @@ test('dirty staging changes resume only for the exact interrupted task', () => {
     assert.deepEqual(validateStagingWorktree(repo, 'CAMS-HUB-1', null), { dirty: false, resumed: false });
 
     fs.appendFileSync(path.join(repo, 'fixture.txt'), 'partial task work\n');
-    assert.throws(() => validateStagingWorktree(repo, 'CAMS-HUB-1', 'OTHER-TASK-1'), /staging worktree is not clean/);
+    assert.throws(() => validateStagingWorktree(repo, 'CAMS-HUB-1', 'OTHER-TASK-1'), /staging worktree is not clean:[\s\S]*fixture\.txt/);
     assert.deepEqual(validateStagingWorktree(repo, 'CAMS-HUB-1', 'CAMS-HUB-1'), { dirty: true, resumed: true });
     assert.match(fs.readFileSync(path.join(repo, 'fixture.txt'), 'utf8'), /partial task work/);
   } finally { fs.rmSync(repo, { recursive: true, force: true }); }

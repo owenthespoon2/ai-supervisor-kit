@@ -1,4 +1,4 @@
-const SKIP = [/\(confirm\)/i, /\[OWEN REVIEW/i, /\[NEEDS OWEN/i, /\[!\]/, /\[plan first\]/i];
+const SKIP = [/\(confirm\)/i, /\[OWEN REVIEW/i, /\[NEEDS OWEN/i, /\[!\]/, /\[plan first\]/i, /STOP FOR REVIEW/i];
 function prerequisitesDone(line, board) {
   const dependencies = [...line.matchAll(/\bafter\s+([A-Z][A-Z0-9]*(?:-[A-Z0-9]+)+)\b/g)].map((match) => match[1]);
   return dependencies.every((id) => {

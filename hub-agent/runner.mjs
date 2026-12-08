@@ -127,11 +127,28 @@ function runCopilot(cfg, model, prompt) {
 const readJson = (p, d) => { try { return JSON.parse(fs.readFileSync(p, 'utf8')); } catch { return d; } };
 export const writeState = (dir, s) => fs.writeFileSync(path.join(dir, 'state.json'), JSON.stringify({ ...s, pid: process.pid, updated: new Date().toISOString() }, null, 2));
 
+export function recordPreflightFailure(stateDir, runsFile, task, cfg, reason) {
+  const ts = new Date().toISOString();
+  const prior = readJson(path.join(stateDir, 'state.json'), {});
+  writeState(stateDir, {
+    ...prior,
+    status: 'halted',
+    task,
+    step: 'preflight',
+    reason,
+    failure: { stage: 'preflight', exitCode: null, stderr: reason }
+  });
+  fs.appendFileSync(runsFile, JSON.stringify({
+    ts, task, taskId: task, result: 'preflight-failed', error: reason, failureStage: 'preflight',
+    provider: cfg.provider, model: cfg.model, durationMs: 0
+  }) + '\n');
+}
+
 export function validateStagingWorktree(repoDir, taskId, resumeTaskId) {
   const branch = execFileSync('git', ['branch', '--show-current'], { cwd: repoDir, encoding: 'utf8' }).trim();
-  const dirty = execFileSync('git', ['status', '--porcelain'], { cwd: repoDir, encoding: 'utf8' }).trim();
+  const dirty = execFileSync('git', ['status', '--short', '--untracked-files=all'], { cwd: repoDir, encoding: 'utf8' }).trim();
   if (branch !== 'staging') throw new Error(`refusing overnight work on branch "${branch}", not staging`);
-  if (dirty && resumeTaskId !== taskId) throw new Error('staging worktree is not clean');
+  if (dirty && resumeTaskId !== taskId) throw new Error(`staging worktree is not clean:\n${dirty}`);
   return { dirty: Boolean(dirty), resumed: Boolean(dirty && resumeTaskId === taskId) };
 }
 
@@ -502,8 +519,9 @@ export async function main(argv) {
       if (worktree.resumed) console.log(`Resuming ${task.id} with its preserved staging changes.`);
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
-      writeState(stateDir, { status: 'halted', task: task.id, reason, yen: { total, day } });
+      recordPreflightFailure(stateDir, runsFile, task.id, cfg, reason);
       console.error(reason);
+      await sendTelegramPing(cfg, `Agent preflight failed for ${task.id}: ${reason}\nThe staging worktree was not changed.`);
       return 1;
     }
 
