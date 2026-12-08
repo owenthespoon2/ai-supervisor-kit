@@ -66,7 +66,7 @@ test('breaker', () => {
   assert.equal(b.record(false), true);
 });
 
-import { parseUsage, buildPrompt, parseArgs, isAllowanceFailure, readCopilotSessionErrors, runCopilotWithFallback, blockStillOpenTask, commitStagedTask, collectProcessOutput, sendTelegramPing, captureReviewBestEffort, validateStagingWorktree, writeState, recordPreflightFailure, deliverStagedTaskToMain, runRequiredTaskChecks, boardTaskIsDone } from './runner.mjs';
+import { parseUsage, buildPrompt, parseArgs, isAllowanceFailure, readCopilotSessionErrors, runCopilotWithFallback, blockStillOpenTask, commitStagedTask, collectProcessOutput, sendTelegramPing, captureReviewBestEffort, validateStagingWorktree, writeState, recordPreflightFailure, deliverStagedTaskToMain, runRequiredTaskChecks, boardTaskIsDone, commandFailureDetails } from './runner.mjs';
 test('runner helpers', () => {
   const out = '{"type":"step_finish","part":{"type":"step-finish","tokens":{"input":100,"output":50,"cache":{"read":10,"write":5}}}}\nnoise\n{"type":"text","part":{"type":"text","text":"x\\nlesson here"}}';
   const u = parseUsage(out);
@@ -229,6 +229,28 @@ test('same-task guard changes exactly one still-open board line into a blocked l
     assert.match(board, /^- \[!\] \*\*TASK-1:\*\* Do it \(blocked: runner said ok but line remains\)/m);
     assert.equal(blockStillOpenTask(repo, 'MISSING', 'not found'), false);
   } finally { fs.rmSync(repo, { recursive: true, force: true }); }
+});
+
+test('command failures keep the real exit status and diagnostic output', () => {
+  const details = commandFailureDetails({
+    status: 1,
+    code: null,
+    signal: null,
+    stdout: Buffer.from('command output'),
+    stderr: Buffer.from('permission denied')
+  });
+  assert.deepEqual(details, {
+    exitCode: 1,
+    errorCode: null,
+    signal: null,
+    output: 'command output\npermission denied'
+  });
+  assert.deepEqual(commandFailureDetails(Object.assign(new Error('spawn failed'), { code: 'EACCES' })), {
+    exitCode: null,
+    errorCode: 'EACCES',
+    signal: null,
+    output: ''
+  });
 });
 
 test('staging commit records a completed task once on staging only', () => {

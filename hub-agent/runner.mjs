@@ -14,6 +14,22 @@ import { makeBreaker } from './breaker.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 
+function execHidden(command, args, options = {}) {
+  return execFileSync(command, args, { ...options, windowsHide: true });
+}
+
+export function commandFailureDetails(error) {
+  const failure = error && typeof error === 'object' ? error : {};
+  const text = (value) => Buffer.isBuffer(value) ? value.toString() : String(value ?? '');
+  const output = [text(failure.stdout), text(failure.stderr)].filter(Boolean).join('\n').slice(-4000);
+  return {
+    exitCode: typeof failure.status === 'number' ? failure.status : null,
+    errorCode: typeof failure.code === 'string' ? failure.code : null,
+    signal: typeof failure.signal === 'string' ? failure.signal : null,
+    output
+  };
+}
+
 export function parseArgs(argv) {
   const a = { dryRun: false, stop: false, config: null };
   for (let i = 0; i < argv.length; i++) {
@@ -145,8 +161,8 @@ export function recordPreflightFailure(stateDir, runsFile, task, cfg, reason) {
 }
 
 export function validateStagingWorktree(repoDir, taskId, resumeTaskId) {
-  const branch = execFileSync('git', ['branch', '--show-current'], { cwd: repoDir, encoding: 'utf8' }).trim();
-  const dirty = execFileSync('git', ['status', '--short', '--untracked-files=all'], { cwd: repoDir, encoding: 'utf8' }).trim();
+  const branch = execHidden('git', ['branch', '--show-current'], { cwd: repoDir, encoding: 'utf8' }).trim();
+  const dirty = execHidden('git', ['status', '--short', '--untracked-files=all'], { cwd: repoDir, encoding: 'utf8' }).trim();
   if (branch !== 'staging') throw new Error(`refusing overnight work on branch "${branch}", not staging`);
   if (dirty && resumeTaskId !== taskId) throw new Error(`staging worktree is not clean:\n${dirty}`);
   return { dirty: Boolean(dirty), resumed: Boolean(dirty && resumeTaskId === taskId) };
@@ -265,18 +281,18 @@ export function blockStillOpenTask(repoDir, taskId, reason) {
 }
 
 export function commitStagedTask(repoDir, taskId) {
-  const branch = execFileSync('git', ['branch', '--show-current'], { cwd: repoDir, encoding: 'utf8' }).trim();
+  const branch = execHidden('git', ['branch', '--show-current'], { cwd: repoDir, encoding: 'utf8' }).trim();
   if (branch !== 'staging') throw new Error(`Refusing to commit overnight work on branch "${branch}", not staging.`);
-  execFileSync('git', ['diff', '--check'], { cwd: repoDir, stdio: 'pipe' });
-  execFileSync('git', ['add', '-A'], { cwd: repoDir, stdio: 'ignore' });
-  const changed = execFileSync('git', ['diff', '--cached', '--name-only'], { cwd: repoDir, encoding: 'utf8' }).trim();
+  execHidden('git', ['diff', '--check'], { cwd: repoDir, stdio: 'pipe' });
+  execHidden('git', ['add', '-A'], { cwd: repoDir, stdio: 'ignore' });
+  const changed = execHidden('git', ['diff', '--cached', '--name-only'], { cwd: repoDir, encoding: 'utf8' }).trim();
   if (!changed) throw new Error(`Task ${taskId || 'unknown'} finished without a staged change to commit.`);
-  execFileSync('git', ['commit', '-m', `feat(agent): ${taskId || 'task'} staged task`, '-m', 'Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>'], { cwd: repoDir, stdio: 'pipe' });
-  return execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoDir, encoding: 'utf8' }).trim();
+  execHidden('git', ['commit', '-m', `feat(agent): ${taskId || 'task'} staged task`, '-m', 'Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>'], { cwd: repoDir, stdio: 'pipe' });
+  return execHidden('git', ['rev-parse', 'HEAD'], { cwd: repoDir, encoding: 'utf8' }).trim();
 }
 
 function git(repoDir, args, options = {}) {
-  return execFileSync('git', args, { cwd: repoDir, encoding: 'utf8', ...options }).trim();
+  return execHidden('git', args, { cwd: repoDir, encoding: 'utf8', ...options }).trim();
 }
 
 function markBoardTaskDone(text, taskId) {
@@ -303,7 +319,7 @@ function findDeliveredTaskCommit(stagingRepoDir, deliveryRepoDir, base, taskComm
 
   const board = git(deliveryRepoDir, ['show', `${base}:BOARD.md`]);
   if (!boardTaskIsDoneText(board, taskId)) throw new Error(`Main has a matching task commit but ${taskId} is not marked done.`);
-  const patch = execFileSync('git', ['diff', '--binary', `${taskCommit}^`, taskCommit, '--', '.', ':(exclude)BOARD.md'], {
+  const patch = execHidden('git', ['diff', '--binary', `${taskCommit}^`, taskCommit, '--', '.', ':(exclude)BOARD.md'], {
     cwd: stagingRepoDir, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024
   });
   if (!patch.trim()) throw new Error(`The staged commit for ${taskId} has no task changes to verify.`);
@@ -312,7 +328,7 @@ function findDeliveredTaskCommit(stagingRepoDir, deliveryRepoDir, base, taskComm
   const env = { ...process.env, GIT_INDEX_FILE: indexFile };
   try {
     git(deliveryRepoDir, ['read-tree', `${candidates[0]}^{tree}`], { env });
-    execFileSync('git', ['apply', '--cached', '--reverse', '--check', '--3way'], {
+    execHidden('git', ['apply', '--cached', '--reverse', '--check', '--3way'], {
       cwd: deliveryRepoDir, env, input: patch, stdio: 'pipe'
     });
   } catch {
@@ -335,7 +351,7 @@ export function deliverStagedTaskToMain(repoDir, taskCommit, taskId, stateDir, d
   const prior = stateFile ? readJson(stateFile, {}) : {};
   if (prior.stagedCommit === taskCommit && prior.deliveryCommit) {
     try {
-      execFileSync('git', ['merge-base', '--is-ancestor', prior.deliveryCommit, base], { cwd: deliveryRepoDir, stdio: 'ignore' });
+      execHidden('git', ['merge-base', '--is-ancestor', prior.deliveryCommit, base], { cwd: deliveryRepoDir, stdio: 'ignore' });
       return prior.deliveryCommit;
     } catch { /* The pending commit is not on main; rebuild against the latest main tip. */ }
   }
@@ -349,18 +365,18 @@ export function deliverStagedTaskToMain(repoDir, taskCommit, taskId, stateDir, d
   const env = { ...process.env, GIT_INDEX_FILE: indexFile };
   try {
     git(deliveryRepoDir, ['read-tree', base], { env });
-    const patch = execFileSync('git', ['diff', '--binary', `${taskCommit}^`, taskCommit], {
+    const patch = execHidden('git', ['diff', '--binary', `${taskCommit}^`, taskCommit], {
       cwd: repoDir, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024
     });
-    if (patch.trim()) execFileSync('git', ['apply', '--cached', '--3way'], { cwd: deliveryRepoDir, env, input: patch, stdio: 'pipe' });
+    if (patch.trim()) execHidden('git', ['apply', '--cached', '--3way'], { cwd: deliveryRepoDir, env, input: patch, stdio: 'pipe' });
 
     const board = git(deliveryRepoDir, ['show', ':BOARD.md'], { env });
     const updatedBoard = markBoardTaskDone(board, taskId);
-    const blob = execFileSync('git', ['hash-object', '-w', '--stdin'], { cwd: deliveryRepoDir, env, input: updatedBoard, encoding: 'utf8' }).trim();
+    const blob = execHidden('git', ['hash-object', '-w', '--stdin'], { cwd: deliveryRepoDir, env, input: updatedBoard, encoding: 'utf8' }).trim();
     git(deliveryRepoDir, ['update-index', '--add', '--cacheinfo', `100644,${blob},BOARD.md`], { env });
     const tree = git(deliveryRepoDir, ['write-tree'], { env });
     const message = git(repoDir, ['show', '-s', '--format=%B', taskCommit]);
-    const delivered = execFileSync('git', ['commit-tree', tree, '-p', base], { cwd: deliveryRepoDir, env, input: message, encoding: 'utf8' }).trim();
+    const delivered = execHidden('git', ['commit-tree', tree, '-p', base], { cwd: deliveryRepoDir, env, input: message, encoding: 'utf8' }).trim();
     if (stateDir) {
       fs.mkdirSync(stateDir, { recursive: true });
       writeState(stateDir, { ...prior, status: 'halted', task: taskId, reason: 'main delivery pending', deliveryPending: true, stagedCommit: taskCommit, deliveryCommit: delivered });
@@ -374,9 +390,9 @@ export function deliverStagedTaskToMain(repoDir, taskCommit, taskId, stateDir, d
 
 export function markLocalTaskDone(repoDir, taskId, note = 'Delivered to main after checks passed.') {
   const script = path.join(repoDir, 'scripts', 'board.mjs');
-  execFileSync(process.execPath, [script, 'done', taskId, note], { cwd: repoDir, stdio: 'pipe' });
-  execFileSync('git', ['add', '--', 'BOARD.md'], { cwd: repoDir, stdio: 'pipe' });
-  execFileSync('git', ['commit', '-m', `chore(agent): record ${taskId} delivery`, '-m', 'Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>'], { cwd: repoDir, stdio: 'pipe' });
+  execHidden(process.execPath, [script, 'done', taskId, note], { cwd: repoDir, stdio: 'pipe' });
+  execHidden('git', ['add', '--', 'BOARD.md'], { cwd: repoDir, stdio: 'pipe' });
+  execHidden('git', ['commit', '-m', `chore(agent): record ${taskId} delivery`, '-m', 'Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>'], { cwd: repoDir, stdio: 'pipe' });
   return git(repoDir, ['rev-parse', 'HEAD']);
 }
 
@@ -393,7 +409,7 @@ export function changedTaskFiles(repoDir) {
   return [...new Set(names.filter(Boolean))];
 }
 
-export function runRequiredTaskChecks(repoDir, files, execute = execFileSync) {
+export function runRequiredTaskChecks(repoDir, files, execute = execHidden) {
   const run = (command, args) => execute(command, args, { cwd: repoDir, stdio: 'pipe', maxBuffer: 16 * 1024 * 1024, timeout: 10 * 60 * 1000 });
   run('git', ['diff', '--check']);
   const hubFiles = files.filter((file) => file.startsWith('apps/hub/'));
@@ -631,20 +647,23 @@ export async function main(argv) {
       markLocalTaskDone(cfg.repoDir, task.id, cfg.autoPushMain ? undefined : 'Completed after checks passed.');
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error);
-      const errorText = error && typeof error === 'object'
-        ? tail([error.stdout, error.stderr].map((value) => Buffer.isBuffer(value) ? value.toString() : String(value ?? '')).filter(Boolean).join('\n'))
-        : '';
+      const commandFailure = commandFailureDetails(error);
+      const exitDetail = [
+        commandFailure.exitCode === null ? '' : `exit code ${commandFailure.exitCode}`,
+        commandFailure.errorCode ? `error code ${commandFailure.errorCode}` : '',
+        commandFailure.signal ? `signal ${commandFailure.signal}` : ''
+      ].filter(Boolean).join(', ');
       const pendingDelivery = Boolean(taskCommit && cfg.autoPushMain);
-      const reason = pendingDelivery ? `main delivery failed: ${detail}` : `task checks or commit failed: ${detail}`;
+      const reason = `${pendingDelivery ? 'main delivery failed' : 'task checks or commit failed'}: ${detail}${exitDetail ? ` (${exitDetail})` : ''}`;
       const currentState = readJson(path.join(stateDir, 'state.json'), {});
       writeState(stateDir, {
         ...currentState,
         status: 'halted', task: task.id, step: pendingDelivery ? 'main delivery' : 'required checks',
-        reason, failure: { stage: pendingDelivery ? 'delivery' : 'checks-or-commit', exitCode: r.code, stderr: errorText },
+        reason, failure: { stage: pendingDelivery ? 'delivery' : 'checks-or-commit', ...commandFailure },
         ...(pendingDelivery ? { deliveryPending: true, stagedCommit: taskCommit } : {}),
         yen: { total, day }
       });
-      fs.appendFileSync(runsFile, JSON.stringify({ ...runRecord, result: pendingDelivery ? 'delivery-failed' : 'fail', error: reason, stderr: errorText || undefined, stagedCommit: taskCommit || undefined }) + '\n');
+      fs.appendFileSync(runsFile, JSON.stringify({ ...runRecord, result: pendingDelivery ? 'delivery-failed' : 'fail', error: reason, stderr: commandFailure.output || undefined, stagedCommit: taskCommit || undefined }) + '\n');
       console.error(reason);
       await notifyTaskEnd('halted', taskCommit, `${reason}\nRespond with /agent retry ${task.id}, /agent skip ${task.id}, or /agent stop.`);
       return 1;
