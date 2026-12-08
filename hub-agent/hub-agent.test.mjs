@@ -397,6 +397,24 @@ test('delivery three-way merges a task change beside a new main section', () => 
   } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
 });
 
+test('delivery retry recognizes a verified task commit when saved delivery state was lost', () => {
+  const f = initDeliveryFixture();
+  try {
+    const stateDir = path.join(f.root, 'state');
+    const delivered = deliverStagedTaskToMain(f.stage, f.taskCommit, 'TASK-1', stateDir, f.seed);
+    const stateFile = path.join(stateDir, 'state.json');
+    const state = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+    delete state.deliveryCommit;
+    fs.writeFileSync(stateFile, JSON.stringify(state));
+
+    assert.equal(deliverStagedTaskToMain(f.stage, f.taskCommit, 'TASK-1', stateDir, f.seed), delivered);
+    const commits = f.gitAt(f.origin, '--git-dir', f.origin, 'log', '--format=%s', 'main')
+      .split(/\r?\n/).filter((subject) => subject === 'feat(agent): TASK-1 staged task');
+    assert.equal(commits.length, 1);
+    assert.equal(boardTaskIsDone(f.stage, 'TASK-1'), false);
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+});
+
 test('delivery conflict fails without changing or discarding the staged task commit', () => {
   const f = initDeliveryFixture(true);
   try {

@@ -287,6 +287,42 @@ function markBoardTaskDone(text, taskId) {
   return text.replace(line, (_whole, prefix, rest) => `${prefix}[x]${rest} → Delivered to main after checks passed.`);
 }
 
+function boardTaskIsDoneText(text, taskId) {
+  const escaped = taskId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`^\\s*- \\[x\\] \\*\\*${escaped}(?:\\s|\\*|:)`, 'm').test(text);
+}
+
+function findDeliveredTaskCommit(stagingRepoDir, deliveryRepoDir, base, taskCommit, taskId) {
+  const stagedSubject = git(stagingRepoDir, ['show', '-s', '--format=%s', taskCommit]);
+  const candidates = git(deliveryRepoDir, ['log', '--format=%H%x09%s', base])
+    .split(/\r?\n/)
+    .filter((line) => line.slice(line.indexOf('\t') + 1) === stagedSubject)
+    .map((line) => line.slice(0, line.indexOf('\t')));
+  if (!candidates.length) return null;
+  if (candidates.length !== 1) throw new Error(`Found multiple main commits for ${taskId}; manual delivery review is required.`);
+
+  const board = git(deliveryRepoDir, ['show', `${base}:BOARD.md`]);
+  if (!boardTaskIsDoneText(board, taskId)) throw new Error(`Main has a matching task commit but ${taskId} is not marked done.`);
+  const patch = execFileSync('git', ['diff', '--binary', `${taskCommit}^`, taskCommit, '--', '.', ':(exclude)BOARD.md'], {
+    cwd: stagingRepoDir, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024
+  });
+  if (!patch.trim()) throw new Error(`The staged commit for ${taskId} has no task changes to verify.`);
+
+  const indexFile = path.join(os.tmpdir(), `hub-agent-verify-index-${randomUUID()}`);
+  const env = { ...process.env, GIT_INDEX_FILE: indexFile };
+  try {
+    git(deliveryRepoDir, ['read-tree', `${candidates[0]}^{tree}`], { env });
+    execFileSync('git', ['apply', '--cached', '--reverse', '--check', '--3way'], {
+      cwd: deliveryRepoDir, env, input: patch, stdio: 'pipe'
+    });
+  } catch {
+    throw new Error(`Main has a matching commit for ${taskId}, but its staged changes could not be verified.`);
+  } finally {
+    fs.rmSync(indexFile, { force: true });
+  }
+  return candidates[0];
+}
+
 /** Push only this task's change onto the fetched main tip; staging history never reaches origin/main. */
 export function deliverStagedTaskToMain(repoDir, taskCommit, taskId, stateDir, deliveryRepoDir) {
   if (!deliveryRepoDir) throw new Error('The main delivery checkout is not configured.');
@@ -306,6 +342,8 @@ export function deliverStagedTaskToMain(repoDir, taskCommit, taskId, stateDir, d
 
   if (git(repoDir, ['rev-parse', 'HEAD']) !== taskCommit) throw new Error('The task commit is no longer the staging HEAD.');
   if (git(repoDir, ['status', '--porcelain'])) throw new Error('The staging checkout must be clean before delivery.');
+  const alreadyDelivered = findDeliveredTaskCommit(repoDir, deliveryRepoDir, base, taskCommit, taskId);
+  if (alreadyDelivered) return alreadyDelivered;
 
   const indexFile = path.join(os.tmpdir(), `hub-agent-index-${randomUUID()}`);
   const env = { ...process.env, GIT_INDEX_FILE: indexFile };
@@ -343,9 +381,7 @@ export function markLocalTaskDone(repoDir, taskId, note = 'Delivered to main aft
 }
 
 export function boardTaskIsDone(repoDir, taskId) {
-  const escaped = taskId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const doneLine = new RegExp(`^\\s*- \\[x\\] \\*\\*${escaped}(?:\\s|\\*|:)`, 'm');
-  return doneLine.test(fs.readFileSync(path.join(repoDir, 'BOARD.md'), 'utf8'));
+  return boardTaskIsDoneText(fs.readFileSync(path.join(repoDir, 'BOARD.md'), 'utf8'), taskId);
 }
 
 export function changedTaskFiles(repoDir) {
@@ -484,7 +520,8 @@ export async function main(argv) {
         continue;
       } catch (error) {
         const reason = `main delivery retry failed: ${error instanceof Error ? error.message : String(error)}`;
-        writeState(stateDir, { ...savedState, status: 'halted', reason, deliveryPending: true, yen: { total, day } });
+        const latestState = readJson(path.join(stateDir, 'state.json'), savedState);
+        writeState(stateDir, { ...latestState, status: 'halted', task: savedState.task, reason, deliveryPending: true, yen: { total, day } });
         console.error(reason);
         await sendTelegramPing(cfg, `Agent delivery failed for ${savedState.task}: ${reason}\nRespond with /agent retry ${savedState.task} or /agent stop ${savedState.task}.`);
         return 1;
