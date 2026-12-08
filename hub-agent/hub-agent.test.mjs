@@ -53,6 +53,10 @@ test('pick-task', () => {
   assert.equal(pickTask(t, 'C-2').id, 'C-2');
   assert.equal(pickTask(t, 'B-3'), null);
   assert.equal(pickTask('- [x] **A:**'), null);
+  const dependent = '- [!] **ATTEND-HUB-4:** waiting\n- [ ] **ATTEND-HUB-5 (after ATTEND-HUB-4):** dependent\n- [ ] **TASK-6:** independent';
+  assert.equal(pickTask(dependent).id, 'TASK-6');
+  assert.equal(pickTask(dependent, 'ATTEND-HUB-5'), null);
+  assert.equal(pickTask(dependent.replace('[!]', '[x]'), 'ATTEND-HUB-5').id, 'ATTEND-HUB-5');
 });
 test('breaker', () => {
   const b = makeBreaker(3);
@@ -61,13 +65,61 @@ test('breaker', () => {
   assert.equal(b.record(false), true);
 });
 
-import { parseUsage, buildPrompt, parseArgs, isAllowanceFailure, runCopilotWithFallback, blockStillOpenTask, commitStagedTask, collectProcessOutput, sendTelegramPing } from './runner.mjs';
+import { parseUsage, buildPrompt, parseArgs, isAllowanceFailure, readCopilotSessionErrors, runCopilotWithFallback, blockStillOpenTask, commitStagedTask, collectProcessOutput, sendTelegramPing, captureReviewBestEffort, validateStagingWorktree, writeState, deliverStagedTaskToMain, runRequiredTaskChecks, boardTaskIsDone } from './runner.mjs';
 test('runner helpers', () => {
   const out = '{"type":"step_finish","part":{"type":"step-finish","tokens":{"input":100,"output":50,"cache":{"read":10,"write":5}}}}\nnoise\n{"type":"text","part":{"type":"text","text":"x\\nlesson here"}}';
   const u = parseUsage(out);
   assert.deepEqual([u.input, u.output, u.cacheRead, u.cacheWrite, u.lesson], [100, 50, 10, 5, 'lesson here']);
   assert.match(buildPrompt('{{REPO}}|{{TASK}}', 'R', ' T '), /^R\|T$/);
   assert.equal(parseArgs(['--dry-run', '--config', 'c']).dryRun, true);
+});
+
+test('running state keeps the runner PID for watchdog liveness checks', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-agent-state-'));
+  try {
+    writeState(dir, { status: 'running', task: 'CAMS-HUB-1', step: 'Copilot CLI session' });
+    const state = JSON.parse(fs.readFileSync(path.join(dir, 'state.json'), 'utf8'));
+    assert.equal(state.pid, process.pid);
+    assert.equal(state.task, 'CAMS-HUB-1');
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('halted state persists the task failure stage, exit code and stderr tail', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-agent-failure-'));
+  try {
+    writeState(dir, { status: 'halted', task: 'TASK-1', reason: 'focused test failed', failure: { stage: 'checks', exitCode: 1, stderr: 'fixture failure' } });
+    const state = JSON.parse(fs.readFileSync(path.join(dir, 'state.json'), 'utf8'));
+    assert.deepEqual(state.failure, { stage: 'checks', exitCode: 1, stderr: 'fixture failure' });
+    assert.equal(state.status, 'halted');
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('dirty staging changes resume only for the exact interrupted task', () => {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-agent-resume-'));
+  const git = (...args) => execFileSync('git', args, { cwd: repo, stdio: 'ignore' });
+  try {
+    git('init');
+    git('branch', '-M', 'staging');
+    git('config', 'user.name', 'Alex');
+    git('config', 'user.email', 'alex@example.test');
+    fs.writeFileSync(path.join(repo, 'fixture.txt'), 'before\n');
+    git('add', 'fixture.txt');
+    git('commit', '-m', 'fixture');
+    assert.deepEqual(validateStagingWorktree(repo, 'CAMS-HUB-1', null), { dirty: false, resumed: false });
+
+    fs.appendFileSync(path.join(repo, 'fixture.txt'), 'partial task work\n');
+    assert.throws(() => validateStagingWorktree(repo, 'CAMS-HUB-1', 'OTHER-TASK-1'), /staging worktree is not clean/);
+    assert.deepEqual(validateStagingWorktree(repo, 'CAMS-HUB-1', 'CAMS-HUB-1'), { dirty: true, resumed: true });
+    assert.match(fs.readFileSync(path.join(repo, 'fixture.txt'), 'utf8'), /partial task work/);
+  } finally { fs.rmSync(repo, { recursive: true, force: true }); }
+});
+
+test('review capture failures are reported without blocking the completed task', async () => {
+  const logs = [];
+  const error = await captureReviewBestEffort(async () => { throw new Error('fetch failed'); }, (line) => logs.push(line));
+  assert.equal(error, 'review screenshot capture failed: fetch failed');
+  assert.match(logs[0], /committed task will continue/);
+  assert.equal(await captureReviewBestEffort(async () => {}, () => {}), null);
 });
 
 import { shellSafePrompt } from './runner.mjs';
@@ -119,6 +171,37 @@ test('fake failing Copilot dry run switches to the next account and retries exac
   assert.match(logs[0], /switched account to alex-two.*retrying the same task once/);
 });
 
+test('Copilot monthly quota session error switches accounts even when CLI output omits it', async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'copilot-session-errors-'));
+  const firstSession = '00000000-0000-4000-8000-000000000001';
+  const secondSession = '00000000-0000-4000-8000-000000000002';
+  const eventDir = path.join(home, 'session-state', firstSession);
+  fs.mkdirSync(eventDir, { recursive: true });
+  fs.writeFileSync(path.join(eventDir, 'events.jsonl'), JSON.stringify({ type: 'session.error', data: { message: 'You have exceeded your monthly quota' } }) + '\n');
+  const oldHome = process.env.COPILOT_HOME;
+  process.env.COPILOT_HOME = home;
+  try {
+    let runs = 0;
+    const run = async () => ++runs === 1
+      ? { code: 1, out: '', ms: 1, sessionId: firstSession }
+      : { code: 0, out: 'ok', ms: 1, sessionId: secondSession };
+    const request = async (url, options) => {
+      if (url.endsWith('?accounts=1')) return { ok: true, json: async () => ({ accounts: [{ login: 'alex-one', active: true }, { login: 'alex-two', active: false }] }) };
+      assert.equal(JSON.parse(options.body).login, 'alex-two');
+      return { ok: true, json: async () => ({ accounts: [{ login: 'alex-one', active: false }, { login: 'alex-two', active: true }] }) };
+    };
+    const result = await runCopilotWithFallback({ accountsApiUrl: 'http://fake/api' }, 'auto', 'same prompt', run, request, () => {});
+    assert.match(readCopilotSessionErrors(firstSession, home), /monthly quota/);
+    assert.equal(result.result.sessionId, secondSession);
+    assert.equal(result.switchedAccount, 'alex-two');
+    assert.equal(runs, 2);
+  } finally {
+    if (oldHome === undefined) delete process.env.COPILOT_HOME;
+    else process.env.COPILOT_HOME = oldHome;
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test('same-task guard changes exactly one still-open board line into a blocked line', () => {
   const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-agent-board-'));
   try {
@@ -150,6 +233,30 @@ test('staging commit records a completed task once on staging only', () => {
   } finally { fs.rmSync(repo, { recursive: true, force: true }); }
 });
 
+test('staging commit failures preserve Git stderr for the halted run state', () => {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-agent-commit-fail-'));
+  const git = (...args) => execFileSync('git', args, { cwd: repo, encoding: 'utf8' }).trim();
+  try {
+    git('init');
+    git('branch', '-M', 'staging');
+    git('config', 'user.name', 'Alex');
+    git('config', 'user.email', 'alex@example.test');
+    fs.writeFileSync(path.join(repo, 'fixture.txt'), 'before\n');
+    git('add', '-A');
+    git('commit', '-m', 'fixture base');
+    fs.writeFileSync(path.join(repo, 'fixture.txt'), 'after\n');
+    const hook = path.join(repo, '.git', 'hooks', 'pre-commit');
+    fs.writeFileSync(hook, '#!/bin/sh\nprintf "fixture hook failure\\n" >&2\nexit 1\n');
+    fs.chmodSync(hook, 0o755);
+    assert.throws(() => commitStagedTask(repo, 'TASK-1'), (error) => {
+      assert.match(error.stderr.toString(), /fixture hook failure/);
+      return true;
+    });
+    assert.equal(git('branch', '--show-current'), 'staging');
+    assert.match(git('status', '--porcelain'), /^M  fixture\.txt$/m);
+  } finally { fs.rmSync(repo, { recursive: true, force: true }); }
+});
+
 test('runner output is forwarded as child stdout and stderr arrive', async () => {
   const child = new EventEmitter();
   child.stdout = new PassThrough();
@@ -161,8 +268,107 @@ test('runner output is forwarded as child stdout and stderr arrive', async () =>
   child.emit('close', 0);
   const result = await done;
   assert.equal(result.out, 'first chunk\nsecond chunk\n');
+  assert.equal(result.stderr, 'second chunk\n');
   assert.deepEqual(forwarded, ['first chunk\n', 'second chunk\n']);
   assert.equal(result.code, 0);
+});
+
+test('required checks run the changed Hub tests and type-check before delivery', () => {
+  const calls = [];
+  const check = runRequiredTaskChecks('C:\\repo', ['apps/hub/src/lib/example.test.ts', 'apps/hub/src/lib/example.ts'], (command, args) => {
+    calls.push([command, args]);
+    return Buffer.from('');
+  });
+  assert.deepEqual(calls.map(([command]) => command), ['git', 'pnpm', 'pnpm']);
+  assert.deepEqual(calls[1][1], ['--filter', 'hub', 'exec', 'vitest', 'run', 'src/lib/example.test.ts', '--reporter=dot']);
+  assert.deepEqual(calls[2][1], ['--filter', 'hub', 'check']);
+  assert.equal(check.length, 3);
+});
+
+test('a failed required test stops the check sequence before type-check or delivery', () => {
+  const calls = [];
+  assert.throws(() => runRequiredTaskChecks('C:\\repo', ['apps/hub/src/lib/example.test.ts', 'apps/hub/src/lib/example.ts'], (command, args) => {
+    calls.push([command, args]);
+    if (command === 'pnpm') throw new Error('test command failed');
+    return Buffer.from('');
+  }), /test command failed/);
+  assert.equal(calls.length, 2);
+});
+
+function initDeliveryFixture(conflict = false) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-agent-delivery-'));
+  const origin = path.join(root, 'origin.git');
+  const seed = path.join(root, 'seed');
+  const stage = path.join(root, 'staging');
+  const gitAt = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
+  const configUser = (cwd) => {
+    gitAt(cwd, 'config', 'user.name', 'Alex');
+    gitAt(cwd, 'config', 'user.email', 'alex@example.test');
+  };
+  execFileSync('git', ['init', '--bare', '--initial-branch=main', origin]);
+  execFileSync('git', ['init', '--initial-branch=main', seed]);
+  configUser(seed);
+  gitAt(seed, 'remote', 'add', 'origin', origin);
+  fs.writeFileSync(path.join(seed, 'BOARD.md'), '- [ ] **TASK-1:** Update fixture\n');
+  fs.writeFileSync(path.join(seed, 'shared.txt'), 'stable\nbase\n');
+  gitAt(seed, 'add', '-A');
+  gitAt(seed, 'commit', '-m', 'fixture base');
+  gitAt(seed, 'push', '-u', 'origin', 'main');
+  execFileSync('git', ['clone', origin, stage]);
+  gitAt(stage, 'branch', '-M', 'staging');
+  configUser(stage);
+  fs.writeFileSync(path.join(stage, 'pending-review.txt'), 'must not reach main\n');
+  gitAt(stage, 'add', 'pending-review.txt');
+  gitAt(stage, 'commit', '-m', 'historical pending review');
+  if (conflict) {
+    fs.writeFileSync(path.join(seed, 'shared.txt'), 'stable\nremote\n');
+    gitAt(seed, 'add', 'shared.txt');
+    gitAt(seed, 'commit', '-m', 'concurrent main update');
+    gitAt(seed, 'push', 'origin', 'main');
+  }
+  fs.writeFileSync(path.join(stage, 'shared.txt'), 'stable\ntask change\n');
+  gitAt(stage, 'add', 'shared.txt');
+  gitAt(stage, 'commit', '-m', 'feat(agent): TASK-1 staged task');
+  return { root, origin, stage, seed, gitAt, taskCommit: gitAt(stage, 'rev-parse', 'HEAD') };
+}
+
+test('delivery pushes one task-only commit to main, excluding older staging reviews', () => {
+  const f = initDeliveryFixture();
+  try {
+    fs.writeFileSync(path.join(f.seed, 'unrelated-local.txt'), 'preserve local change\n');
+    f.gitAt(f.seed, 'add', 'unrelated-local.txt');
+    const mainStatusBefore = f.gitAt(f.seed, 'status', '--porcelain');
+    const stateDir = path.join(f.root, 'state');
+    const delivered = deliverStagedTaskToMain(f.stage, f.taskCommit, 'TASK-1', stateDir, f.seed);
+    const mainBoard = f.gitAt(f.origin, '--git-dir', f.origin, 'show', 'main:BOARD.md');
+    const mainText = f.gitAt(f.origin, '--git-dir', f.origin, 'show', 'main:shared.txt');
+    assert.match(mainBoard, /^- \[x\] \*\*TASK-1/m);
+    assert.equal(mainText, 'stable\ntask change');
+    assert.throws(() => f.gitAt(f.origin, '--git-dir', f.origin, 'cat-file', '-e', 'main:pending-review.txt'));
+    assert.throws(() => f.gitAt(f.origin, '--git-dir', f.origin, 'cat-file', '-e', 'main:unrelated-local.txt'));
+    const stageBoard = path.join(f.stage, 'BOARD.md');
+    fs.writeFileSync(stageBoard, fs.readFileSync(stageBoard, 'utf8').replace('- [ ] ', '- [x] ') + '→ delivered\n');
+    f.gitAt(f.stage, 'add', 'BOARD.md');
+    f.gitAt(f.stage, 'commit', '-m', 'local board delivery marker');
+    assert.equal(boardTaskIsDone(f.stage, 'TASK-1'), true);
+    assert.equal(deliverStagedTaskToMain(f.stage, f.taskCommit, 'TASK-1', stateDir, f.seed), delivered);
+    assert.equal(f.gitAt(f.stage, 'branch', '--show-current'), 'staging');
+    assert.equal(f.gitAt(f.stage, 'status', '--porcelain'), '');
+    assert.equal(f.gitAt(f.seed, 'status', '--porcelain'), mainStatusBefore);
+    const state = JSON.parse(fs.readFileSync(path.join(stateDir, 'state.json'), 'utf8'));
+    assert.equal(state.deliveryCommit, delivered);
+    assert.equal(state.deliveryPending, true);
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test('delivery conflict fails without changing or discarding the staged task commit', () => {
+  const f = initDeliveryFixture(true);
+  try {
+    assert.throws(() => deliverStagedTaskToMain(f.stage, f.taskCommit, 'TASK-1', null, f.seed), /patch|conflict|apply/i);
+    assert.equal(f.gitAt(f.stage, 'rev-parse', 'HEAD'), f.taskCommit);
+    assert.equal(f.gitAt(f.stage, 'status', '--porcelain'), '');
+    assert.equal(f.gitAt(f.origin, '--git-dir', f.origin, 'show', 'main:shared.txt'), 'stable\nremote');
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
 });
 
 test('Telegram task pings use the repository notifier stdin contract', async () => {
@@ -192,4 +398,26 @@ test('Telegram task pings use the repository notifier stdin contract', async () 
   assert.deepEqual(JSON.parse(input), { type: 'plain', text: 'Agent task started: TASK-1' });
   assert.match(logs[0], /sent \(messageId 7\)/);
   assert.deepEqual(errors, []);
+});
+
+test('Telegram notification failures are surfaced without losing the run failure', async () => {
+  const child = new EventEmitter();
+  child.stdin = new PassThrough();
+  child.stdout = new PassThrough();
+  child.stderr = new PassThrough();
+  const logs = [];
+  const errors = [];
+  const ping = sendTelegramPing(
+    { repoDir: 'C:\\repo' },
+    'Agent task failed: TASK-1',
+    () => child,
+    (line) => logs.push(line),
+    (line) => errors.push(line)
+  );
+  await new Promise((resolve) => setImmediate(resolve));
+  child.stderr.write('Telegram offline\n');
+  child.emit('close', 1);
+  assert.equal(await ping, false);
+  assert.deepEqual(logs, []);
+  assert.match(errors[0], /Telegram offline/);
 });

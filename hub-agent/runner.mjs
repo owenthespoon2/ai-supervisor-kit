@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // hub-agent runner: one fresh `opencode run` session per BOARD task.
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { execFileSync, spawn } from 'node:child_process';
@@ -85,19 +86,21 @@ export function parseCopilotUsageSnapshot(value) {
 export function collectProcessOutput(child, startedAt = Date.now(), write = (chunk) => process.stdout.write(chunk)) {
   return new Promise((resolve) => {
     let out = '';
+    let stderr = '';
     let settled = false;
     const finish = (code) => {
       if (settled) return;
       settled = true;
-      resolve({ code, out, ms: Date.now() - startedAt });
+      resolve({ code, out, stderr, ms: Date.now() - startedAt });
     };
-    const capture = (chunk) => {
+    const capture = (chunk, isStderr = false) => {
       const text = chunk.toString();
       out += text;
+      if (isStderr) stderr += text;
       write(text);
     };
     child.stdout.on('data', capture);
-    child.stderr.on('data', capture);
+    child.stderr.on('data', (chunk) => capture(chunk, true));
     child.on('close', finish);
     child.on('error', () => finish(-1));
   });
@@ -122,7 +125,15 @@ function runCopilot(cfg, model, prompt) {
 }
 
 const readJson = (p, d) => { try { return JSON.parse(fs.readFileSync(p, 'utf8')); } catch { return d; } };
-const writeState = (dir, s) => fs.writeFileSync(path.join(dir, 'state.json'), JSON.stringify({ ...s, pid: process.pid, updated: new Date().toISOString() }, null, 2));
+export const writeState = (dir, s) => fs.writeFileSync(path.join(dir, 'state.json'), JSON.stringify({ ...s, pid: process.pid, updated: new Date().toISOString() }, null, 2));
+
+export function validateStagingWorktree(repoDir, taskId, resumeTaskId) {
+  const branch = execFileSync('git', ['branch', '--show-current'], { cwd: repoDir, encoding: 'utf8' }).trim();
+  const dirty = execFileSync('git', ['status', '--porcelain'], { cwd: repoDir, encoding: 'utf8' }).trim();
+  if (branch !== 'staging') throw new Error(`refusing overnight work on branch "${branch}", not staging`);
+  if (dirty && resumeTaskId !== taskId) throw new Error('staging worktree is not clean');
+  return { dirty: Boolean(dirty), resumed: Boolean(dirty && resumeTaskId === taskId) };
+}
 
 export async function sendTelegramPing(cfg, text, spawnProcess = spawn, log = console.log, errorLog = console.error) {
   const script = path.join(cfg.repoDir, 'scripts', 'notify-telegram.mjs');
@@ -166,9 +177,33 @@ export function isAllowanceFailure(text) {
   return /\b(?:allowance|quota|rate[\s_-]?limit(?:[_-][a-z]+)*|too many requests|usage limit|premium requests? (?:are )?(?:exhausted|used up|exceeded))\b/i.test(String(text));
 }
 
+export function readCopilotSessionErrors(sessionId, home = process.env.COPILOT_HOME || path.join(os.homedir(), '.copilot')) {
+  if (!/^[0-9a-f-]{36}$/i.test(String(sessionId || ''))) return '';
+  let text;
+  try {
+    text = fs.readFileSync(path.join(home, 'session-state', sessionId, 'events.jsonl'), 'utf8');
+  } catch (error) {
+    if (error?.code === 'ENOENT') return '';
+    throw error;
+  }
+  const messages = [];
+  for (const line of text.split(/\r?\n/)) {
+    try {
+      const event = JSON.parse(line);
+      const message = event.type === 'session.error' ? event.data?.message || event.data?.error : null;
+      if (typeof message === 'string') messages.push(message);
+    } catch { /* partial line */ }
+  }
+  return messages.join('\n');
+}
+
 export async function runCopilotWithFallback(cfg, model, prompt, run = runCopilot, request = fetch, log = console.log, onAccountSwitch = async () => {}) {
   const first = await run(cfg, model, prompt);
-  if (first.code === 0 || !isAllowanceFailure(first.out)) return { result: first, attempts: [first], switchedAccount: null, switchError: null };
+  if (first.code === 0) return { result: first, attempts: [first], switchedAccount: null, switchError: null };
+  let sessionErrors = '';
+  try { sessionErrors = readCopilotSessionErrors(first.sessionId); }
+  catch (error) { log(`Could not read Copilot session errors: ${error instanceof Error ? error.message : String(error)}`); }
+  if (!isAllowanceFailure(`${first.out}\n${sessionErrors}`)) return { result: first, attempts: [first], switchedAccount: null, switchError: null };
   const endpoint = cfg.accountsApiUrl || 'http://127.0.0.1:5180/api/ai/agent';
   try {
     const accountsResponse = await request(`${endpoint}?accounts=1`);
@@ -215,11 +250,106 @@ export function blockStillOpenTask(repoDir, taskId, reason) {
 export function commitStagedTask(repoDir, taskId) {
   const branch = execFileSync('git', ['branch', '--show-current'], { cwd: repoDir, encoding: 'utf8' }).trim();
   if (branch !== 'staging') throw new Error(`Refusing to commit overnight work on branch "${branch}", not staging.`);
+  execFileSync('git', ['diff', '--check'], { cwd: repoDir, stdio: 'pipe' });
   execFileSync('git', ['add', '-A'], { cwd: repoDir, stdio: 'ignore' });
   const changed = execFileSync('git', ['diff', '--cached', '--name-only'], { cwd: repoDir, encoding: 'utf8' }).trim();
   if (!changed) throw new Error(`Task ${taskId || 'unknown'} finished without a staged change to commit.`);
-  execFileSync('git', ['commit', '-m', `feat(agent): ${taskId || 'task'} staged task`, '-m', 'Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>'], { cwd: repoDir, stdio: 'ignore' });
+  execFileSync('git', ['commit', '-m', `feat(agent): ${taskId || 'task'} staged task`, '-m', 'Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>'], { cwd: repoDir, stdio: 'pipe' });
   return execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoDir, encoding: 'utf8' }).trim();
+}
+
+function git(repoDir, args, options = {}) {
+  return execFileSync('git', args, { cwd: repoDir, encoding: 'utf8', ...options }).trim();
+}
+
+function markBoardTaskDone(text, taskId) {
+  const escaped = taskId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const line = new RegExp(`^(\\s*- )\\[ \\]( \\*\\*${escaped}(?:\\s|\\*|:)[^\\r\\n]*)$`, 'gm');
+  const matches = [...text.matchAll(line)];
+  if (matches.length !== 1) throw new Error(`Expected one open BOARD line for ${taskId}, found ${matches.length}.`);
+  return text.replace(line, (_whole, prefix, rest) => `${prefix}[x]${rest} → Delivered to main after checks passed.`);
+}
+
+/** Push only this task's change onto the fetched main tip; staging history never reaches origin/main. */
+export function deliverStagedTaskToMain(repoDir, taskCommit, taskId, stateDir, deliveryRepoDir) {
+  if (!deliveryRepoDir) throw new Error('The main delivery checkout is not configured.');
+  const branch = git(repoDir, ['branch', '--show-current']);
+  if (branch !== 'staging') throw new Error(`Refusing delivery from branch "${branch}", not staging.`);
+  if (git(deliveryRepoDir, ['branch', '--show-current']) !== 'main') throw new Error('The delivery checkout must be on main.');
+  git(deliveryRepoDir, ['fetch', '--no-tags', 'origin', 'refs/heads/main']);
+  const base = git(deliveryRepoDir, ['rev-parse', 'FETCH_HEAD']);
+  const stateFile = stateDir ? path.join(stateDir, 'state.json') : '';
+  const prior = stateFile ? readJson(stateFile, {}) : {};
+  if (prior.stagedCommit === taskCommit && prior.deliveryCommit) {
+    try {
+      execFileSync('git', ['merge-base', '--is-ancestor', prior.deliveryCommit, base], { cwd: deliveryRepoDir, stdio: 'ignore' });
+      return prior.deliveryCommit;
+    } catch { /* The pending commit is not on main; rebuild against the latest main tip. */ }
+  }
+
+  if (git(repoDir, ['rev-parse', 'HEAD']) !== taskCommit) throw new Error('The task commit is no longer the staging HEAD.');
+  if (git(repoDir, ['status', '--porcelain'])) throw new Error('The staging checkout must be clean before delivery.');
+
+  const indexFile = path.join(os.tmpdir(), `hub-agent-index-${randomUUID()}`);
+  const env = { ...process.env, GIT_INDEX_FILE: indexFile };
+  try {
+    git(deliveryRepoDir, ['read-tree', base], { env });
+    const patch = execFileSync('git', ['diff', '--binary', `${taskCommit}^`, taskCommit], {
+      cwd: repoDir, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024
+    });
+    if (patch.trim()) execFileSync('git', ['apply', '--cached'], { cwd: deliveryRepoDir, env, input: patch, stdio: 'pipe' });
+
+    const board = git(deliveryRepoDir, ['show', ':BOARD.md'], { env });
+    const updatedBoard = markBoardTaskDone(board, taskId);
+    const blob = execFileSync('git', ['hash-object', '-w', '--stdin'], { cwd: deliveryRepoDir, env, input: updatedBoard, encoding: 'utf8' }).trim();
+    git(deliveryRepoDir, ['update-index', '--add', '--cacheinfo', `100644,${blob},BOARD.md`], { env });
+    const tree = git(deliveryRepoDir, ['write-tree'], { env });
+    const message = git(repoDir, ['show', '-s', '--format=%B', taskCommit]);
+    const delivered = execFileSync('git', ['commit-tree', tree, '-p', base], { cwd: deliveryRepoDir, env, input: message, encoding: 'utf8' }).trim();
+    if (stateDir) {
+      fs.mkdirSync(stateDir, { recursive: true });
+      writeState(stateDir, { ...prior, status: 'halted', task: taskId, reason: 'main delivery pending', deliveryPending: true, stagedCommit: taskCommit, deliveryCommit: delivered });
+    }
+    git(deliveryRepoDir, ['push', 'origin', `${delivered}:refs/heads/main`]);
+    return delivered;
+  } finally {
+    fs.rmSync(indexFile, { force: true });
+  }
+}
+
+export function markLocalTaskDone(repoDir, taskId, note = 'Delivered to main after checks passed.') {
+  const script = path.join(repoDir, 'scripts', 'board.mjs');
+  execFileSync(process.execPath, [script, 'done', taskId, note], { cwd: repoDir, stdio: 'pipe' });
+  execFileSync('git', ['add', '--', 'BOARD.md'], { cwd: repoDir, stdio: 'pipe' });
+  execFileSync('git', ['commit', '-m', `chore(agent): record ${taskId} delivery`, '-m', 'Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>'], { cwd: repoDir, stdio: 'pipe' });
+  return git(repoDir, ['rev-parse', 'HEAD']);
+}
+
+export function boardTaskIsDone(repoDir, taskId) {
+  const escaped = taskId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const doneLine = new RegExp(`^\\s*- \\[x\\] \\*\\*${escaped}(?:\\s|\\*|:)`, 'm');
+  return doneLine.test(fs.readFileSync(path.join(repoDir, 'BOARD.md'), 'utf8'));
+}
+
+export function changedTaskFiles(repoDir) {
+  const names = [
+    ...git(repoDir, ['diff', '--name-only']).split(/\r?\n/),
+    ...git(repoDir, ['diff', '--cached', '--name-only']).split(/\r?\n/),
+    ...git(repoDir, ['ls-files', '--others', '--exclude-standard']).split(/\r?\n/)
+  ];
+  return [...new Set(names.filter(Boolean))];
+}
+
+export function runRequiredTaskChecks(repoDir, files, execute = execFileSync) {
+  const run = (command, args) => execute(command, args, { cwd: repoDir, stdio: 'pipe', maxBuffer: 16 * 1024 * 1024, timeout: 10 * 60 * 1000 });
+  run('git', ['diff', '--check']);
+  const hubFiles = files.filter((file) => file.startsWith('apps/hub/'));
+  const hubTests = hubFiles.filter((file) => /^apps\/hub\/src\/.*\.test\.ts$/.test(file)).map((file) => file.slice('apps/hub/'.length));
+  if (hubTests.length) run('pnpm', ['--filter', 'hub', 'exec', 'vitest', 'run', ...hubTests, '--reporter=dot']);
+  if (hubFiles.length) run('pnpm', ['--filter', 'hub', 'check']);
+  const nodeTests = files.filter((file) => /\.test\.(?:mjs|js)$/.test(file) && !file.startsWith('apps/hub/'));
+  if (nodeTests.length) run(process.execPath, ['--test', ...nodeTests]);
+  return ['git diff --check', ...(hubTests.length ? [`Hub focused tests (${hubTests.length})`] : []), ...(hubFiles.length ? ['Hub type-check'] : []), ...(nodeTests.length ? [`Node tests (${nodeTests.length})`] : [])];
 }
 
 async function captureReview(cfg, commit) {
@@ -227,9 +357,21 @@ async function captureReview(cfg, commit) {
   const response = await fetch(endpoint, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ action: 'captureReview', commit })
+    body: JSON.stringify({ action: 'captureReview', commit }),
+    signal: AbortSignal.timeout(180_000)
   });
   if (!response.ok) throw new Error(`Screenshot capture returned HTTP ${response.status}.`);
+}
+
+export async function captureReviewBestEffort(capture, log = console.error) {
+  try {
+    await capture();
+    return null;
+  } catch (error) {
+    const reason = `review screenshot capture failed: ${error instanceof Error ? error.message : String(error)}`;
+    log(`${reason}; the committed task will continue.`);
+    return reason;
+  }
 }
 
 function runOpenCode(cfg, model, prompt) {
@@ -302,12 +444,35 @@ export async function main(argv) {
   let total = runs.reduce((s, r) => s + (r.yen || 0), 0);
   let day = runs.filter((r) => (r.ts || '').startsWith(today)).reduce((s, r) => s + (r.yen || 0), 0);
   const avg = runs.length ? total / runs.length : 100; // yen estimate per task step
+  let resumeTaskId = cfg.resumeTaskId;
 
   for (;;) {
     cfg = loadConfig(args.config); // re-read: caps can be raised mid-task
     if (fs.existsSync(stopFile)) { writeState(stateDir, { status: 'stopped', yen: { total, day } }); console.log('stopped'); return 0; }
     const board = fs.readFileSync(path.join(cfg.repoDir, 'BOARD.md'), 'utf8');
     const task = pickTask(board, cfg.taskId);
+    const savedState = readJson(path.join(stateDir, 'state.json'), {});
+    if (!args.dryRun && savedState.deliveryPending) {
+      if (!savedState.task || !savedState.stagedCommit) {
+        const reason = 'pending main delivery has no saved task commit';
+        writeState(stateDir, { ...savedState, status: 'halted', reason, yen: { total, day } });
+        await sendTelegramPing(cfg, `Agent delivery needs attention: ${reason}. Do not start another task until it is resolved.`);
+        return 1;
+      }
+      try {
+        const delivered = deliverStagedTaskToMain(cfg.repoDir, savedState.stagedCommit, savedState.task, stateDir, cfg.deliveryRepoDir);
+        if (!boardTaskIsDone(cfg.repoDir, savedState.task)) markLocalTaskDone(cfg.repoDir, savedState.task);
+        writeState(stateDir, { status: 'running', task: savedState.task, step: `delivered to main (${delivered.slice(0, 12)})`, yen: { total, day } });
+        await sendTelegramPing(cfg, `Agent task delivered: ${savedState.task}\nMain commit: ${delivered}\nThe task is marked done.`);
+        continue;
+      } catch (error) {
+        const reason = `main delivery retry failed: ${error instanceof Error ? error.message : String(error)}`;
+        writeState(stateDir, { ...savedState, status: 'halted', reason, deliveryPending: true, yen: { total, day } });
+        console.error(reason);
+        await sendTelegramPing(cfg, `Agent delivery failed for ${savedState.task}: ${reason}\nRespond with /agent retry ${savedState.task} or /agent stop ${savedState.task}.`);
+        return 1;
+      }
+    }
     if (!task) { writeState(stateDir, { status: 'idle', reason: 'no open task', yen: { total, day } }); console.log('no open task'); return 0; }
     if (!task.id && !args.dryRun) { writeState(stateDir, { status: 'halted', reason: 'open BOARD task has no task ID', yen: { total, day } }); console.error('open BOARD task has no task ID'); return 1; }
     const prompt = buildPrompt(tpl, cfg.repoDir, task.line);
@@ -331,16 +496,12 @@ export async function main(argv) {
     }
 
     try {
-      const branch = execFileSync('git', ['branch', '--show-current'], { cwd: cfg.repoDir, encoding: 'utf8' }).trim();
-      const dirty = execFileSync('git', ['status', '--porcelain'], { cwd: cfg.repoDir, encoding: 'utf8' }).trim();
-      if (branch !== 'staging' || dirty) {
-        const reason = branch !== 'staging' ? `refusing overnight work on branch "${branch}", not staging` : 'staging worktree is not clean';
-        writeState(stateDir, { status: 'halted', task: task.id, reason, yen: { total, day } });
-        console.error(reason);
-        return 1;
-      }
+      const taskResumePermit = resumeTaskId;
+      resumeTaskId = null;
+      const worktree = validateStagingWorktree(cfg.repoDir, task.id, taskResumePermit);
+      if (worktree.resumed) console.log(`Resuming ${task.id} with its preserved staging changes.`);
     } catch (error) {
-      const reason = `could not verify the staging worktree: ${error instanceof Error ? error.message : String(error)}`;
+      const reason = error instanceof Error ? error.message : String(error);
       writeState(stateDir, { status: 'halted', task: task.id, reason, yen: { total, day } });
       console.error(reason);
       return 1;
@@ -383,52 +544,60 @@ export async function main(argv) {
       if (detail) lines.push(`Detail: ${detail}`);
       return sendTelegramPing(cfg, lines.join('\n'));
     };
-    let boardAfter = fs.readFileSync(path.join(cfg.repoDir, 'BOARD.md'), 'utf8');
-    let blocked = false;
-    const escapedTaskId = task.id?.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const remainsOpen = task.id
-      ? new RegExp(`^\\s*- \\[ \\] \\*\\*${escapedTaskId}(?:\\s|\\*|:)`, 'm').test(boardAfter)
-      : boardAfter.includes(task.line);
-    if (r.code === 0 && remainsOpen) {
-      blocked = blockStillOpenTask(cfg.repoDir, task.id, 'run ended ok but the task is still open on the board');
-      if (!blocked) {
-        const reason = `task ${task.id || '(unknown)'} remained open and could not be marked blocked safely`;
-        writeState(stateDir, { status: 'halted', task: task.id, reason, yen: { total, day } });
-        console.error(reason);
-        await notifyTaskEnd('halted', null, reason);
-        return 1;
-      }
-      console.log(`blocked ${task.id}: run ended ok but the task is still open on the board`);
-      boardAfter = fs.readFileSync(path.join(cfg.repoDir, 'BOARD.md'), 'utf8');
-    }
-    const ok = r.code === 0 && !blocked && !remainsOpen;
     total += yen; day += yen;
-    let commit = null;
-    if (r.code === 0 && (ok || blocked)) {
-      try {
-        commit = commitStagedTask(cfg.repoDir, task.id);
-        console.log(`staged commit: ${commit}`);
-        try {
-          if (cfg.skipReview) console.log('Review capture skipped for a project without the Hub review integration.');
-          else await captureReview(cfg, commit);
-        }
-        catch (error) {
-          const reason = `review screenshot capture failed: ${error instanceof Error ? error.message : String(error)}`;
-          writeState(stateDir, { status: 'halted', task: task.id, commit, reason, yen: { total, day } });
-          console.error(`${reason} (${commit})`);
-          await notifyTaskEnd('done (review capture failed)', commit, reason);
-          return 1;
-        }
-      } catch (error) {
-        const reason = `staging commit failed: ${error instanceof Error ? error.message : String(error)}`;
-        writeState(stateDir, { status: 'halted', task: task.id, reason, yen: { total, day } });
-        console.error(reason);
-        await notifyTaskEnd('halted (staging commit failed)', null, reason);
-        return 1;
-      }
+    const repo = cfg.projectLabel || (path.basename(cfg.repoDir).toLowerCase() === 'staging' ? path.basename(path.dirname(cfg.repoDir)) : path.basename(cfg.repoDir));
+    const runRecord = {
+      ts: new Date().toISOString(), task: task.id, taskId: task.id, projectId: cfg.projectId || undefined, project: repo, repo, repoDir: cfg.repoDir, provider: cfg.provider, model: cu?.model || model,
+      premiumRequests: cu ? cu.premiumRequests : undefined, accountSwitch, sessionId: r.sessionId, tokens: { in: u.input, out: u.output, cacheRead: u.cacheRead, cacheWrite: u.cacheWrite },
+      yen: Math.round(yen * 100) / 100, requests: cfg.provider === 'copilot' ? Math.max(1, u.steps) : undefined, durationMs: r.ms, lesson: u.lesson
+    };
+    const tail = (value) => String(value ?? '').slice(-4000);
+    if (r.code !== 0) {
+      const reason = `Agent command exited with code ${r.code}.`;
+      const stderr = tail(r.stderr);
+      writeState(stateDir, { status: 'halted', task: task.id, step: 'task failed', reason, failure: { stage: 'task', exitCode: r.code, stderr }, yen: { total, day } });
+      fs.appendFileSync(runsFile, JSON.stringify({ ...runRecord, result: 'fail', error: reason, stderr: stderr || undefined }) + '\n');
+      await notifyTaskEnd('halted', null, `${reason}\nRespond with /agent retry ${task.id}, /agent skip ${task.id}, or /agent stop.`);
+      return 1;
     }
-    fs.appendFileSync(runsFile, JSON.stringify({ ts: new Date().toISOString(), task: task.id, provider: cfg.provider, model: cu?.model || model, premiumRequests: cu ? cu.premiumRequests : undefined, accountSwitch, commit, tokens: { in: u.input, out: u.output, cacheRead: u.cacheRead, cacheWrite: u.cacheWrite }, yen: Math.round(yen * 100) / 100, requests: cfg.provider === 'copilot' ? Math.max(1, u.steps) : undefined, durationMs: r.ms, result: ok ? 'done' : blocked ? 'blocked' : 'fail', lesson: u.lesson }) + '\n');
-    await notifyTaskEnd(ok ? 'done' : blocked ? 'blocked' : 'fail', commit);
+
+    let taskCommit = null;
+    let deliveredCommit = null;
+    let reviewError = null;
+    let checks = [];
+    try {
+      const files = changedTaskFiles(cfg.repoDir);
+      checks = runRequiredTaskChecks(cfg.repoDir, files);
+      taskCommit = commitStagedTask(cfg.repoDir, task.id);
+      console.log(`staged commit: ${taskCommit}`);
+      if (cfg.skipReview) console.log('Review capture skipped for a project without the Hub review integration.');
+      else reviewError = await captureReviewBestEffort(() => captureReview(cfg, taskCommit));
+      if (cfg.autoPushMain) deliveredCommit = deliverStagedTaskToMain(cfg.repoDir, taskCommit, task.id, stateDir, cfg.deliveryRepoDir);
+      markLocalTaskDone(cfg.repoDir, task.id, cfg.autoPushMain ? undefined : 'Completed after checks passed.');
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      const errorText = error && typeof error === 'object'
+        ? tail([error.stdout, error.stderr].map((value) => Buffer.isBuffer(value) ? value.toString() : String(value ?? '')).filter(Boolean).join('\n'))
+        : '';
+      const pendingDelivery = Boolean(taskCommit && cfg.autoPushMain);
+      const reason = pendingDelivery ? `main delivery failed: ${detail}` : `task checks or commit failed: ${detail}`;
+      const currentState = readJson(path.join(stateDir, 'state.json'), {});
+      writeState(stateDir, {
+        ...currentState,
+        status: 'halted', task: task.id, step: pendingDelivery ? 'main delivery' : 'required checks',
+        reason, failure: { stage: pendingDelivery ? 'delivery' : 'checks-or-commit', exitCode: r.code, stderr: errorText },
+        ...(pendingDelivery ? { deliveryPending: true, stagedCommit: taskCommit } : {}),
+        yen: { total, day }
+      });
+      fs.appendFileSync(runsFile, JSON.stringify({ ...runRecord, result: pendingDelivery ? 'delivery-failed' : 'fail', error: reason, stderr: errorText || undefined, stagedCommit: taskCommit || undefined }) + '\n');
+      console.error(reason);
+      await notifyTaskEnd('halted', taskCommit, `${reason}\nRespond with /agent retry ${task.id}, /agent skip ${task.id}, or /agent stop.`);
+      return 1;
+    }
+    const finalCommit = deliveredCommit ?? taskCommit;
+    fs.appendFileSync(runsFile, JSON.stringify({ ...runRecord, commit: finalCommit, stagedCommit: taskCommit, result: 'done', checks, lesson: u.lesson, reviewError: reviewError || undefined }) + '\n');
+    writeState(stateDir, { status: 'running', task: task.id, step: deliveredCommit ? 'delivered to main' : 'checks passed', commit: finalCommit, yen: { total, day } });
+    await notifyTaskEnd('done', finalCommit, [...checks, ...(reviewError ? [reviewError] : [])].join('; '));
     if (breaker.record(r.code === 0)) {
       const reason = `${breaker.fails} failures in a row`;
       writeState(stateDir, { status: 'halted', task: task.id, reason, yen: { total, day } });
