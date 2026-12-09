@@ -610,9 +610,11 @@ export function mergeBoardQueues(mainText, stagingText) {
   return merged.join('\n');
 }
 
-export function syncBoardQueueFromMain(repoDir) {
-  git(repoDir, ['fetch', '--no-tags', 'origin', 'refs/heads/main']);
-  const mainText = git(repoDir, ['show', 'FETCH_HEAD:BOARD.md']);
+export function syncBoardQueueFromMain(repoDir, deliveryRepoDir = null) {
+  const hasOrigin = git(repoDir, ['remote']).split(/\r?\n/).includes('origin');
+  const sourceRepo = !hasOrigin && deliveryRepoDir ? deliveryRepoDir : repoDir;
+  git(sourceRepo, ['fetch', '--no-tags', 'origin', 'refs/heads/main']);
+  const mainText = git(sourceRepo, ['show', 'FETCH_HEAD:BOARD.md']);
   const boardPath = path.join(repoDir, 'BOARD.md');
   const stagingText = fs.readFileSync(boardPath, 'utf8');
   const merged = mergeBoardQueues(mainText, stagingText);
@@ -685,7 +687,14 @@ function findDeliveredTaskCommit(stagingRepoDir, deliveryRepoDir, base, taskComm
     .split(/\r?\n/)
     .filter((line) => line.slice(line.indexOf('\t') + 1) === stagedSubject)
     .map((line) => line.slice(0, line.indexOf('\t')));
-  if (!candidates.length) return null;
+  if (!candidates.length) {
+    const board = git(deliveryRepoDir, ['show', `${base}:BOARD.md`]);
+    if (boardTaskIsDoneText(board, taskId)) {
+      const boardCommit = git(deliveryRepoDir, ['log', '-n', '1', '--format=%H', base, '--', 'BOARD.md']);
+      return boardCommit || base;
+    }
+    return null;
+  }
   if (candidates.length !== 1) throw new Error(`Found multiple main commits for ${taskId}; manual delivery review is required.`);
 
   const board = git(deliveryRepoDir, ['show', `${base}:BOARD.md`]);
@@ -917,10 +926,20 @@ export async function captureReviewBestEffort(capture, log = console.error) {
   }
 }
 
+export function buildOpenCodeEnv(cfg, model = cfg?.model, baseEnv = process.env, readEnv = readEnvOrRegistry) {
+  const env = { ...baseEnv };
+  if ((cfg?.provider === 'deepseek' || String(model || '').startsWith('deepseek/')) && !env.DEEPSEEK_API_KEY) {
+    const key = readEnv('DEEPSEEK_API_KEY', baseEnv);
+    if (key) env.DEEPSEEK_API_KEY = key;
+  }
+  return env;
+}
+
 function runOpenCode(cfg, model, prompt, write, governor = null) {
   if (process.platform === 'win32') prompt = '"' + shellSafePrompt(prompt) + '"';
   const t0 = Date.now();
-  const p = spawn('opencode', ['--standalone', 'run', '--format', 'json', '--auto', '-m', model, prompt], { cwd: cfg.repoDir, shell: process.platform === 'win32', windowsHide: true });
+  const env = buildOpenCodeEnv(cfg, model);
+  const p = spawn('opencode', ['--standalone', 'run', '--format', 'json', '--auto', '-m', model, prompt], { cwd: cfg.repoDir, env, shell: process.platform === 'win32', windowsHide: true });
   return collectProcessOutput(p, t0, write, governor ? (line, child) => {
     const decision = governor.feedLine(line);
     if (decision) {
@@ -1026,7 +1045,7 @@ export async function main(argv) {
         const worktree = validateStagingWorktree(cfg.repoDir, task.id, taskResumePermit);
         if (worktree.resumed) console.log(`Resuming ${task.id} with its preserved staging changes.`);
         if (!worktree.resumed) {
-          syncBoardQueueFromMain(cfg.repoDir);
+          syncBoardQueueFromMain(cfg.repoDir, cfg.deliveryRepoDir);
           const syncedBoard = fs.readFileSync(path.join(cfg.repoDir, 'BOARD.md'), 'utf8');
           task = pickTask(syncedBoard, cfg.taskId);
           if (!task) {

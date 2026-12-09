@@ -102,7 +102,7 @@ test('breaker', () => {
   assert.equal(b.record(false), true);
 });
 
-import { parseUsage, inferThinkingMode, computeRunMetrics, isTransientFailure, createSessionGovernor, preflightProviderCheck, buildPrompt, parseArgs, isAllowanceFailure, readCopilotSessionErrors, runCopilotWithFallback, blockStillOpenTask, commitStagedTask, collectProcessOutput, createSessionConsole, hasInteractiveDesktop, sendTelegramPing, captureReviewBestEffort, validateStagingWorktree, writeState, recordPreflightFailure, deliverStagedTaskToMain, recoverPendingDelivery, runRequiredTaskChecks, boardTaskIsDone, commandFailureDetails, resolvePnpmCommand, mergeBoardQueues, main } from './runner.mjs';
+import { parseUsage, inferThinkingMode, computeRunMetrics, isTransientFailure, createSessionGovernor, preflightProviderCheck, buildOpenCodeEnv, buildPrompt, parseArgs, isAllowanceFailure, readCopilotSessionErrors, runCopilotWithFallback, blockStillOpenTask, commitStagedTask, collectProcessOutput, createSessionConsole, hasInteractiveDesktop, sendTelegramPing, captureReviewBestEffort, validateStagingWorktree, writeState, recordPreflightFailure, deliverStagedTaskToMain, recoverPendingDelivery, runRequiredTaskChecks, boardTaskIsDone, commandFailureDetails, resolvePnpmCommand, mergeBoardQueues, syncBoardQueueFromMain, main } from './runner.mjs';
 test('runner helpers', () => {
   const out = '{"type":"step_finish","part":{"type":"step-finish","tokens":{"input":100,"output":50,"reasoning":25,"cache":{"read":900,"write":0}}}}\nnoise\n{"type":"text","part":{"type":"text","text":"x\\nlesson here"}}';
   const u = parseUsage(out);
@@ -207,6 +207,22 @@ test('BOARD queue merge preserves main additions and completed or blocked status
     '- [ ] **TASK-1:** one\n- [ ] **TASK-1:** duplicate',
     '- [ ] **TASK-1:** staging'
   ), /duplicate task TASK-1/);
+});
+
+test('syncBoardQueueFromMain reads main BOARD via deliveryRepoDir when staging has no origin remote', () => {
+  const f = initDeliveryFixture();
+  try {
+    f.gitAt(f.stage, 'remote', 'remove', 'origin');
+    const seedBoard = path.join(f.seed, 'BOARD.md');
+    fs.writeFileSync(seedBoard, `${fs.readFileSync(seedBoard, 'utf8').trimEnd()}\n- [ ] **MAIN-2:** from main\n`);
+    f.gitAt(f.seed, 'add', 'BOARD.md');
+    f.gitAt(f.seed, 'commit', '-m', 'add MAIN-2 on main');
+    f.gitAt(f.seed, 'push', 'origin', 'main');
+
+    assert.equal(syncBoardQueueFromMain(f.stage, f.seed), true);
+    const stageBoard = fs.readFileSync(path.join(f.stage, 'BOARD.md'), 'utf8');
+    assert.match(stageBoard, /- \[ \] \*\*MAIN-2:\*\* from main/);
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
 });
 
 test('review capture failures are reported without blocking the completed task', async () => {
@@ -737,6 +753,35 @@ test('explicit recovery recognizes a manually reviewed task commit with exact pr
   } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
 });
 
+test('explicit recovery clears pending delivery when main BOARD already marked the task done directly', () => {
+  const f = initDeliveryFixture(true);
+  try {
+    const stateDir = path.join(f.root, 'state');
+    fs.mkdirSync(stateDir);
+    const seedBoard = path.join(f.seed, 'BOARD.md');
+    fs.writeFileSync(seedBoard, fs.readFileSync(seedBoard, 'utf8').replace('- [ ] **TASK-1:', '- [x] **TASK-1:'));
+    f.gitAt(f.seed, 'add', 'BOARD.md');
+    f.gitAt(f.seed, 'commit', '-m', 'docs(hub): tie off TASK-1 directly on main');
+    f.gitAt(f.seed, 'push', 'origin', 'main');
+    const tiedOffCommit = f.gitAt(f.seed, 'rev-parse', 'HEAD');
+    writeState(stateDir, {
+      status: 'halted', task: 'TASK-1', reason: 'main delivery conflict',
+      deliveryPending: true, stagedCommit: f.taskCommit
+    });
+
+    const delivered = recoverPendingDelivery({
+      repoDir: f.stage, deliveryRepoDir: f.seed, projectLabel: 'Acme Mart'
+    }, stateDir);
+    const state = JSON.parse(fs.readFileSync(path.join(stateDir, 'state.json'), 'utf8'));
+
+    assert.equal(delivered, tiedOffCommit);
+    assert.equal(state.status, 'idle');
+    assert.equal(state.deliveryPending, false);
+    assert.equal(state.deliveryRecovery.status, 'succeeded');
+    assert.equal(boardTaskIsDone(f.stage, 'TASK-1'), true);
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+});
+
 test('explicit recovery rejects a manual delivery with a mismatched staged patch proof', () => {
   const f = initDeliveryFixture();
   try {
@@ -972,4 +1017,31 @@ test('preflightProviderCheck validates DeepSeek key and balance floor and detect
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('buildOpenCodeEnv injects DEEPSEEK_API_KEY from registry fallback when missing in process env', () => {
+  const injected = buildOpenCodeEnv(
+    { provider: 'deepseek', model: 'deepseek/deepseek-flash-thinking' },
+    'deepseek/deepseek-flash-thinking',
+    { PATH: 'C:\\Windows' },
+    (name) => (name === 'DEEPSEEK_API_KEY' ? 'sk-from-reg' : '')
+  );
+  assert.equal(injected.DEEPSEEK_API_KEY, 'sk-from-reg');
+  assert.equal(injected.PATH, 'C:\\Windows');
+
+  const preserved = buildOpenCodeEnv(
+    { provider: 'deepseek', model: 'deepseek/deepseek-flash' },
+    'deepseek/deepseek-flash',
+    { DEEPSEEK_API_KEY: 'sk-existing' },
+    () => 'sk-from-reg'
+  );
+  assert.equal(preserved.DEEPSEEK_API_KEY, 'sk-existing');
+
+  const nonDeepseek = buildOpenCodeEnv(
+    { provider: 'copilot-cli', model: 'auto' },
+    'auto',
+    {},
+    () => 'sk-from-reg'
+  );
+  assert.equal(nonDeepseek.DEEPSEEK_API_KEY, undefined);
 });
