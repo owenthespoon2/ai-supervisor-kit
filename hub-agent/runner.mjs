@@ -197,6 +197,7 @@ export function createSessionGovernor({
   maxTurns = 24,
   maxRepeatErrors = 3,
   maxSessionMs = 20 * 60_000,
+  maxIdleMs = 5 * 60_000,
   offPeak = true,
   price = null,
   startedAt = Date.now(),
@@ -219,13 +220,22 @@ export function createSessionGovernor({
     if (!state.aborted) state.aborted = { failureStage, reason, status };
     return state.aborted;
   };
+  const checkWatchdog = (now = Date.now(), lastActivityAt = startedAt) => {
+    if (state.aborted) return state.aborted;
+    if (maxSessionMs > 0 && now - startedAt >= maxSessionMs) {
+      return abort('loop-breaker', `Session duration cap reached (${Math.round(maxSessionMs / 60_000)} min).`);
+    }
+    if (maxIdleMs > 0 && now - lastActivityAt >= maxIdleMs) {
+      return abort('loop-breaker', `Session idle timeout reached (no output for ${Math.round(maxIdleMs / 60_000)} min).`);
+    }
+    return null;
+  };
   return {
     get state() { return state; },
+    checkWatchdog,
     feedLine(line, now = Date.now()) {
-      if (state.aborted) return state.aborted;
-      if (maxSessionMs > 0 && now - startedAt >= maxSessionMs) {
-        return abort('loop-breaker', `Session duration cap reached (${Math.round(maxSessionMs / 60_000)} min).`);
-      }
+      const expired = checkWatchdog(now, now);
+      if (expired) return expired;
       if (!line || !String(line).trim().startsWith('{')) return null;
       let ev;
       try { ev = JSON.parse(line); } catch { return null; }
@@ -311,18 +321,33 @@ export async function preflightProviderCheck(cfg, request = fetch, env = process
   }
 }
 
-export function collectProcessOutput(child, startedAt = Date.now(), write = (chunk) => process.stdout.write(chunk), onLine = null) {
+export function killProcessTree(child, platform = process.platform, execute = execHidden) {
+  if (!child?.pid) return;
+  if (platform === 'win32') {
+    try {
+      execute('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore', timeout: 5000 });
+      return;
+    } catch { /* fall through to direct kill */ }
+  }
+  try { child.kill('SIGTERM'); } catch { /* already exited */ }
+}
+
+export function collectProcessOutput(child, startedAt = Date.now(), write = (chunk) => process.stdout.write(chunk), onLine = null, { onTick = null, tickMs = 5000 } = {}) {
   return new Promise((resolve) => {
     let out = '';
     let stderr = '';
     let lineBuf = '';
     let settled = false;
+    let lastActivityAt = startedAt;
+    const timer = onTick && tickMs > 0 ? setInterval(() => onTick(child, lastActivityAt, Date.now()), tickMs) : null;
     const finish = (code) => {
       if (settled) return;
       settled = true;
+      if (timer) clearInterval(timer);
       resolve({ code, out, stderr, ms: Date.now() - startedAt });
     };
     const capture = (chunk, isStderr = false) => {
+      lastActivityAt = Date.now();
       const text = chunk.toString();
       out += text;
       if (isStderr) stderr += text;
@@ -394,7 +419,7 @@ function runCopilot(cfg, model, prompt, write) {
   const usageFile = path.join(usageDir, `copilot-usage-${sessionId}.json`);
   cfg.onCopilotSession?.(sessionId);
   const t0 = Date.now();
-  const p = spawn('copilot', ['-p', prompt, '--model', model, '--session-id', sessionId, '--usage-output-file', usageFile, '--output-format', 'json', '--no-ask-user', '--allow-all'], { cwd: cfg.repoDir, shell: process.platform === 'win32', windowsHide: true });
+  const p = spawn('copilot', ['-p', prompt, '--model', model, '--session-id', sessionId, '--usage-output-file', usageFile, '--output-format', 'json', '--no-ask-user', '--allow-all'], { cwd: cfg.repoDir, stdio: ['ignore', 'pipe', 'pipe'], shell: process.platform === 'win32', windowsHide: true });
   return collectProcessOutput(p, t0, write).then((result) => ({ ...result, sessionId, usageFile }));
 }
 
@@ -939,13 +964,15 @@ function runOpenCode(cfg, model, prompt, write, governor = null) {
   if (process.platform === 'win32') prompt = '"' + shellSafePrompt(prompt) + '"';
   const t0 = Date.now();
   const env = buildOpenCodeEnv(cfg, model);
-  const p = spawn('opencode', ['--standalone', 'run', '--format', 'json', '--auto', '-m', model, prompt], { cwd: cfg.repoDir, env, shell: process.platform === 'win32', windowsHide: true });
+  const p = spawn('opencode', ['--standalone', 'run', '--format', 'json', '--auto', '-m', model, prompt], { cwd: cfg.repoDir, env, stdio: ['ignore', 'pipe', 'pipe'], shell: process.platform === 'win32', windowsHide: true });
   return collectProcessOutput(p, t0, write, governor ? (line, child) => {
     const decision = governor.feedLine(line);
-    if (decision) {
-      try { child.kill(); } catch { /* already exited */ }
+    if (decision) killProcessTree(child);
+  } : null, governor ? {
+    onTick: (child, lastActivityAt, now) => {
+      if (governor.checkWatchdog(now, lastActivityAt)) killProcessTree(child);
     }
-  } : null);
+  } : undefined);
 }
 
 async function activeCopilotLogin(cfg) {
@@ -1122,6 +1149,7 @@ export async function main(argv) {
         maxTurns: cfg.maxTurns ?? 24,
         maxRepeatErrors: cfg.maxRepeatErrors ?? 3,
         maxSessionMs: (cfg.maxSessionMinutes ?? 20) * 60_000,
+        maxIdleMs: (cfg.maxIdleMinutes ?? 5) * 60_000,
         offPeak: !isPeak(new Date()),
         price: cfg.price,
         onStep: (gs) => writeState(stateDir, {

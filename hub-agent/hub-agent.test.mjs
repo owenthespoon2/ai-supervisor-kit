@@ -102,7 +102,7 @@ test('breaker', () => {
   assert.equal(b.record(false), true);
 });
 
-import { parseUsage, inferThinkingMode, computeRunMetrics, isTransientFailure, createSessionGovernor, preflightProviderCheck, buildOpenCodeEnv, buildPrompt, parseArgs, isAllowanceFailure, readCopilotSessionErrors, runCopilotWithFallback, blockStillOpenTask, commitStagedTask, collectProcessOutput, createSessionConsole, hasInteractiveDesktop, sendTelegramPing, captureReviewBestEffort, validateStagingWorktree, writeState, recordPreflightFailure, deliverStagedTaskToMain, recoverPendingDelivery, runRequiredTaskChecks, boardTaskIsDone, commandFailureDetails, resolvePnpmCommand, mergeBoardQueues, syncBoardQueueFromMain, main } from './runner.mjs';
+import { parseUsage, inferThinkingMode, computeRunMetrics, isTransientFailure, createSessionGovernor, preflightProviderCheck, buildOpenCodeEnv, killProcessTree, buildPrompt, parseArgs, isAllowanceFailure, readCopilotSessionErrors, runCopilotWithFallback, blockStillOpenTask, commitStagedTask, collectProcessOutput, createSessionConsole, hasInteractiveDesktop, sendTelegramPing, captureReviewBestEffort, validateStagingWorktree, writeState, recordPreflightFailure, deliverStagedTaskToMain, recoverPendingDelivery, runRequiredTaskChecks, boardTaskIsDone, commandFailureDetails, resolvePnpmCommand, mergeBoardQueues, syncBoardQueueFromMain, main } from './runner.mjs';
 test('runner helpers', () => {
   const out = '{"type":"step_finish","part":{"type":"step-finish","tokens":{"input":100,"output":50,"reasoning":25,"cache":{"read":900,"write":0}}}}\nnoise\n{"type":"text","part":{"type":"text","text":"x\\nlesson here"}}';
   const u = parseUsage(out);
@@ -1044,4 +1044,34 @@ test('buildOpenCodeEnv injects DEEPSEEK_API_KEY from registry fallback when miss
     () => 'sk-from-reg'
   );
   assert.equal(nonDeepseek.DEEPSEEK_API_KEY, undefined);
+});
+
+test('session governor idle watchdog aborts frozen silent processes and kills the tree', async () => {
+  const startedAt = 1000;
+  const gIdle = createSessionGovernor({ startedAt, maxIdleMs: 300_000, maxSessionMs: 1_200_000 });
+  assert.equal(gIdle.checkWatchdog(startedAt + 299_999, startedAt), null);
+  const aborted = gIdle.checkWatchdog(startedAt + 300_000, startedAt);
+  assert.equal(aborted?.failureStage, 'loop-breaker');
+  assert.match(aborted?.reason || '', /idle timeout/i);
+
+  const calls = [];
+  killProcessTree({ pid: 4321, kill: () => calls.push('direct') }, 'win32', (cmd, args) => calls.push([cmd, args]));
+  assert.deepEqual(calls, [['taskkill', ['/pid', '4321', '/T', '/F']]]);
+
+  const child = new EventEmitter();
+  child.pid = 9999;
+  child.stdout = new PassThrough();
+  child.stderr = new PassThrough();
+  child.kill = () => {};
+  let ticks = 0;
+  const out = collectProcessOutput(child, Date.now(), () => {}, null, {
+    tickMs: 15,
+    onTick: () => {
+      ticks++;
+      if (ticks >= 2) child.emit('close', 1);
+    }
+  });
+  const res = await out;
+  assert.equal(res.code, 1);
+  assert.ok(ticks >= 2);
 });
