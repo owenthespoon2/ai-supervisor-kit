@@ -1,13 +1,15 @@
 {
   "provider": "deepseek",
-  "model": "deepseek/deepseek-v4-pro",
-  "smallModel": "deepseek/deepseek-v4.1-flash",
-  "caps": { "perTask": 300, "perDay": 800, "total": 3000 },
+  "model": "deepseek/deepseek-flash-thinking",
+  "smallModel": "deepseek/deepseek-flash",
+  "caps": { "perTask": 150, "perDay": 500, "total": 1000 },
   "offPeakOnly": true,
   "yenPerUsd": 150,
+  "maxTurns": 24,
+  "maxAutoRetries": 1,
   "repoDir": "C:/Projects/spoon-archive/spoon-archive",
   "designModel": "gpt-6-luna",
   "maxFails": 3,
   "stateDir": "./state",
-  "_notes": "provider: deepseek | copilot | copilot-cli (copilot-cli: model auto, DESIGN- tasks use designModel, yen 0, premiumRequests recorded; copilot model e.g. github-copilot/gpt-5, yen 0, requests counted). caps in yen. Hub will own the live copy; runner re-reads it before every step."
+  "_notes": "provider: deepseek | copilot | copilot-cli | gemini (deepseek defaults to deepseek/deepseek-flash-thinking with smallModel deepseek/deepseek-flash; copilot-cli: model auto, DESIGN- tasks use designModel, yen 0, premiumRequests recorded). caps in yen. Hub owns the live copy; runner re-reads it before every step."
 }

@@ -55,9 +55,10 @@ export function buildPrompt(tpl, repo, taskLine) {
 }
 
 // Sum token usage from `opencode run --format json` output (one JSON event per line).
-// Defensive: any event carrying a `tokens` object {input, output, cache:{read,write}} counts once (step-finish events).
+// In OpenCode step_finish, part.tokens.input is uncached (cache-miss) input, separate from cache.read/write,
+// and part.tokens.reasoning is separate from part.tokens.output.
 export function parseUsage(out) {
-  const u = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, steps: 0 };
+  const u = { input: 0, inputMiss: 0, output: 0, visibleOutput: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0, steps: 0, reportedCostUsd: 0 };
   let lastText = '';
   for (const line of out.split(/\r?\n/)) {
     if (!line.trim().startsWith('{')) continue;
@@ -65,8 +66,20 @@ export function parseUsage(out) {
     const part = ev.part || ev;
     const t = part.tokens;
     if (t && typeof t === 'object' && (part.type === 'step-finish' || part.type === 'step_finish' || ev.type === 'step_finish')) {
-      u.input += t.input || 0; u.output += (t.output || 0) + (t.reasoning || 0);
-      u.cacheRead += t.cache?.read || 0; u.cacheWrite += t.cache?.write || 0; u.steps++;
+      const miss = Number(t.input) || 0;
+      const vis = Number(t.output) || 0;
+      const reas = Number(t.reasoning) || 0;
+      const cr = Number(t.cache?.read) || 0;
+      const cw = Number(t.cache?.write) || 0;
+      u.input += miss;
+      u.inputMiss += miss;
+      u.visibleOutput += vis;
+      u.reasoning += reas;
+      u.output += vis + reas;
+      u.cacheRead += cr;
+      u.cacheWrite += cw;
+      u.reportedCostUsd += Number(part.cost) || 0;
+      u.steps++;
     }
     if (part.type === 'text' && part.text) lastText = part.text;
   }
@@ -77,20 +90,85 @@ export function parseUsage(out) {
 // Parse `copilot -p ... --output-format json` JSONL: assistant events carry "model", last line is the result event.
 export function parseCopilotUsage(out) {
   const r = { premiumRequests: 0, model: '', linesAdded: 0, linesRemoved: 0, filesModified: [], exitCode: null };
+  let lastText = '';
   for (const line of String(out).split(/\r?\n/)) {
     if (!line.trim().startsWith('{')) continue;
     let ev; try { ev = JSON.parse(line); } catch { continue; }
     if (typeof ev.model === 'string' && ev.model) r.model = ev.model;
     else if (typeof ev.data?.model === 'string' && ev.data.model) r.model = ev.data.model;
+    const txt = ev.data?.content || ev.message?.content || ev.part?.text || ev.text;
+    if (typeof txt === 'string' && txt.trim()) lastText = txt;
     if (ev.type === 'result') {
       r.exitCode = ev.exitCode ?? null;
       const u = ev.usage || {};
       r.premiumRequests = u.premiumRequests || 0;
       r.linesAdded = u.codeChanges?.linesAdded || 0; r.linesRemoved = u.codeChanges?.linesRemoved || 0;
       r.filesModified = u.codeChanges?.filesModified || [];
+      if (typeof ev.result === 'string' && ev.result.trim()) lastText = ev.result;
     }
   }
+  const lesson = lastText.trim().split(/\r?\n/).filter(Boolean).pop() || '';
+  if (lesson) r.lesson = lesson.slice(0, 240);
   return r;
+}
+
+export function inferThinkingMode(provider, model, cfg = {}) {
+  if (cfg.thinking === 'off' || cfg.thinking === false) return 'off';
+  if (typeof cfg.thinking === 'string' && cfg.thinking) return cfg.thinking;
+  const m = String(model || '').toLowerCase();
+  if (provider === 'copilot' || provider === 'copilot-cli') return 'unknown';
+  if (m.includes('pro-high') || m.includes('high')) return 'high';
+  if (m.includes('pro-low') || m.includes('v4-pro')) return 'low';
+  if (m.includes('flash') && (m.includes('thinking') || m.includes('reason'))) return 'on';
+  if (m.includes('flash') || m.includes('non-thinking') || m.includes('no-thinking')) return 'off';
+  return 'unknown';
+}
+
+export function computeRunMetrics({ tokens, steps = 0, durationMs = 0, costUsdValue = 0, costYen = 0, diffFiles = 0, diffLines = 0 }) {
+  const inputMiss = Number(tokens?.inputMiss ?? tokens?.in ?? 0) || 0;
+  const cacheRead = Number(tokens?.cacheRead ?? 0) || 0;
+  const cacheWrite = Number(tokens?.cacheWrite ?? 0) || 0;
+  const out = Number(tokens?.out ?? 0) || 0;
+  const reasoning = Number(tokens?.reasoning ?? 0) || 0;
+  const cacheDenom = cacheRead + inputMiss + cacheWrite;
+  const cacheHitPct = cacheDenom > 0 ? Math.round((cacheRead / cacheDenom) * 1000) / 10 : 0;
+  const reasoningPct = out > 0 ? Math.round((reasoning / out) * 1000) / 10 : 0;
+  const roundedUsd = Math.round((Number(costUsdValue) || 0) * 1e6) / 1e6;
+  const roundedYen = Math.round((Number(costYen) || 0) * 100) / 100;
+  return {
+    cacheHitPct,
+    reasoningPct,
+    steps: Number(steps) || 0,
+    durationMs: Number(durationMs) || 0,
+    diffFiles: Number(diffFiles) || 0,
+    diffLines: Number(diffLines) || 0,
+    costUsd: roundedUsd,
+    costYen: roundedYen,
+    costPerStepUsd: steps > 0 ? Math.round((roundedUsd / steps) * 1e6) / 1e6 : null,
+    tokensPerDiffLine: diffLines > 0 ? Math.round(((inputMiss + out) / diffLines) * 10) / 10 : null
+  };
+}
+
+export function commitDiffStats(repoDir, commit) {
+  if (!commit) return { diffFiles: 0, diffLines: 0 };
+  try {
+    const out = execHidden('git', ['diff-tree', '--no-commit-id', '--numstat', '-r', commit], { cwd: repoDir, encoding: 'utf8' }).trim();
+    let diffFiles = 0;
+    let diffLines = 0;
+    for (const line of out.split(/\r?\n/)) {
+      if (!line) continue;
+      const parts = line.split('\t');
+      if (parts.length < 3 || parts[2] === 'BOARD.md') continue;
+      diffFiles++;
+      const added = Number(parts[0]);
+      const removed = Number(parts[1]);
+      if (Number.isFinite(added)) diffLines += added;
+      if (Number.isFinite(removed)) diffLines += removed;
+    }
+    return { diffFiles, diffLines };
+  } catch {
+    return { diffFiles: 0, diffLines: 0 };
+  }
 }
 
 export function parseCopilotUsageSnapshot(value) {
@@ -107,10 +185,137 @@ export function parseCopilotUsageSnapshot(value) {
   };
 }
 
-export function collectProcessOutput(child, startedAt = Date.now(), write = (chunk) => process.stdout.write(chunk)) {
+export function isTransientFailure(text) {
+  return /\b(?:429|502|503|504|ETIMEDOUT|ECONNRESET|ENOTFOUND|EAI_AGAIN|fetch failed|rate[\s_-]?limit|timeout)\b/i.test(String(text || ''));
+}
+
+export function createSessionGovernor({
+  provider = 'deepseek',
+  model = '',
+  caps = {},
+  yenPerUsd = 150,
+  maxTurns = 24,
+  maxRepeatErrors = 3,
+  maxSessionMs = 20 * 60_000,
+  offPeak = true,
+  price = null,
+  startedAt = Date.now(),
+  onStep = null
+} = {}) {
+  const state = {
+    steps: 0,
+    inputMiss: 0,
+    cacheRead: 0,
+    cacheWrite: 0,
+    output: 0,
+    reasoning: 0,
+    costUsd: 0,
+    yen: 0,
+    lastErrorSig: '',
+    repeatErrors: 0,
+    aborted: null
+  };
+  const abort = (failureStage, reason, status = 'halted') => {
+    if (!state.aborted) state.aborted = { failureStage, reason, status };
+    return state.aborted;
+  };
+  return {
+    get state() { return state; },
+    feedLine(line, now = Date.now()) {
+      if (state.aborted) return state.aborted;
+      if (maxSessionMs > 0 && now - startedAt >= maxSessionMs) {
+        return abort('loop-breaker', `Session duration cap reached (${Math.round(maxSessionMs / 60_000)} min).`);
+      }
+      if (!line || !String(line).trim().startsWith('{')) return null;
+      let ev;
+      try { ev = JSON.parse(line); } catch { return null; }
+      const part = ev.part || ev;
+      const errText = part?.state?.error || ev.error?.message || ev.error || (part?.is_error ? part?.content : '');
+      if (errText && (part?.state?.status === 'error' || ev.type === 'error' || part?.is_error)) {
+        const sig = String(errText).replace(/\s+/g, ' ').trim().slice(0, 140);
+        if (sig && sig === state.lastErrorSig) state.repeatErrors++;
+        else { state.lastErrorSig = sig; state.repeatErrors = 1; }
+        if (maxRepeatErrors > 0 && state.repeatErrors >= maxRepeatErrors) {
+          return abort('loop-breaker', `Low-gain loop detected: repeated error ${state.repeatErrors} times (${sig.slice(0, 80)}).`);
+        }
+      } else if (part?.type === 'tool-result' || part?.state?.status === 'completed') {
+        state.lastErrorSig = '';
+        state.repeatErrors = 0;
+      }
+      const t = part.tokens;
+      if (t && typeof t === 'object' && (part.type === 'step-finish' || part.type === 'step_finish' || ev.type === 'step_finish')) {
+        state.steps++;
+        state.inputMiss += Number(t.input) || 0;
+        state.cacheRead += Number(t.cache?.read) || 0;
+        state.cacheWrite += Number(t.cache?.write) || 0;
+        const vis = Number(t.output) || 0;
+        const reas = Number(t.reasoning) || 0;
+        state.reasoning += reas;
+        state.output += vis + reas;
+        state.costUsd = costUsd({
+          provider,
+          model,
+          inputMiss: state.inputMiss,
+          cacheRead: state.cacheRead,
+          cacheWrite: state.cacheWrite,
+          output: state.output,
+          reasoning: state.reasoning,
+          offPeak,
+          price
+        });
+        state.yen = state.costUsd * yenPerUsd;
+        onStep?.(state);
+        if (caps?.perTask > 0 && state.yen >= caps.perTask) {
+          return abort('budget', `perTask cap ${caps.perTask} yen reached mid-session (${Math.round(state.yen)} yen); raise cap or stop.`, 'paused');
+        }
+        if (maxTurns > 0 && state.steps >= maxTurns) {
+          return abort('loop-breaker', `Turn cap reached (${state.steps}/${maxTurns} steps).`);
+        }
+      }
+      return null;
+    }
+  };
+}
+
+function readEnvOrRegistry(name, env = process.env, allowRegistry = env === process.env) {
+  if (env[name]) return env[name];
+  if (!allowRegistry || process.platform !== 'win32') return '';
+  try {
+    return execHidden('reg', ['query', 'HKCU\\Environment', '/v', name], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] })
+      .match(/REG_\w+\s+(.+)/)?.[1].trim() ?? '';
+  } catch {
+    return '';
+  }
+}
+
+export async function preflightProviderCheck(cfg, request = fetch, env = process.env, execute = execHidden) {
+  if (fs.existsSync(path.join(cfg.repoDir, 'apps', 'hub', 'package.json'))) {
+    const pnpm = resolvePnpmCommand();
+    execute(pnpm, ['--version'], { cwd: cfg.repoDir, stdio: 'pipe', timeout: 10_000 });
+  }
+  if (cfg.provider === 'deepseek' && !cfg.skipBalanceCheck) {
+    const apiKey = readEnvOrRegistry('DEEPSEEK_API_KEY', env);
+    if (!apiKey) throw new Error('DEEPSEEK_API_KEY is missing.');
+    const res = await request('https://api.deepseek.com/user/balance', {
+      headers: { Authorization: `Bearer ${apiKey}` },
+      signal: AbortSignal.timeout(10_000)
+    });
+    if (!res.ok) throw new Error(`DeepSeek balance check returned HTTP ${res.status}.`);
+    const data = await res.json();
+    const info = data?.balance_infos?.find((x) => x.currency === 'USD') ?? data?.balance_infos?.[0];
+    const balance = Number(info?.total_balance);
+    const minBalance = Number(cfg.minBalanceUSD ?? 0) || 0;
+    if (!Number.isFinite(balance) || balance < minBalance) {
+      throw new Error(`DeepSeek balance $${Number.isFinite(balance) ? balance.toFixed(2) : '?'} is below floor $${minBalance.toFixed(2)}.`);
+    }
+  }
+}
+
+export function collectProcessOutput(child, startedAt = Date.now(), write = (chunk) => process.stdout.write(chunk), onLine = null) {
   return new Promise((resolve) => {
     let out = '';
     let stderr = '';
+    let lineBuf = '';
     let settled = false;
     const finish = (code) => {
       if (settled) return;
@@ -122,6 +327,12 @@ export function collectProcessOutput(child, startedAt = Date.now(), write = (chu
       out += text;
       if (isStderr) stderr += text;
       write(text);
+      if (onLine && !isStderr) {
+        lineBuf += text;
+        const lines = lineBuf.split(/\r?\n/);
+        lineBuf = lines.pop() ?? '';
+        for (const line of lines) onLine(line, child);
+      }
     };
     child.stdout.on('data', capture);
     child.stderr.on('data', (chunk) => capture(chunk, true));
@@ -202,8 +413,8 @@ export function recordPreflightFailure(stateDir, runsFile, task, cfg, reason) {
     failure: { stage: 'preflight', exitCode: null, stderr: reason }
   });
   fs.appendFileSync(runsFile, JSON.stringify({
-    ts, task, taskId: task, result: 'preflight-failed', error: reason, failureStage: 'preflight',
-    provider: cfg.provider, model: cfg.model, durationMs: 0
+    ts, task, taskId: task, runner: 'hub-agent', result: 'preflight-failed', error: reason, failureStage: 'preflight',
+    checkStatus: 'not-recorded', provider: cfg.provider, model: cfg.model, durationMs: 0, yen: 0, costUsd: 0
   }) + '\n');
 }
 
@@ -621,8 +832,8 @@ export function recoverPendingDelivery(cfg, stateDir, runsFile = path.join(state
       fs.mkdirSync(path.dirname(runsFile), { recursive: true });
       fs.appendFileSync(runsFile, JSON.stringify({
         ts: at, task: prior.task, taskId: prior.task, project: cfg.projectLabel,
-        provider: 'none', model: 'none', yen: 0, commit: delivered,
-        stagedCommit: prior.stagedCommit, result: 'delivery-recovered'
+        runner: 'hub-agent', provider: 'none', model: 'none', yen: 0, costUsd: 0, commit: delivered,
+        stagedCommit: prior.stagedCommit, result: 'delivery-recovered', failureStage: null, checkStatus: 'passed'
       }) + '\n');
     }
   } catch (error) {
@@ -706,11 +917,16 @@ export async function captureReviewBestEffort(capture, log = console.error) {
   }
 }
 
-function runOpenCode(cfg, model, prompt, write) {
+function runOpenCode(cfg, model, prompt, write, governor = null) {
   if (process.platform === 'win32') prompt = '"' + shellSafePrompt(prompt) + '"';
   const t0 = Date.now();
   const p = spawn('opencode', ['--standalone', 'run', '--format', 'json', '--auto', '-m', model, prompt], { cwd: cfg.repoDir, shell: process.platform === 'win32', windowsHide: true });
-  return collectProcessOutput(p, t0, write);
+  return collectProcessOutput(p, t0, write, governor ? (line, child) => {
+    const decision = governor.feedLine(line);
+    if (decision) {
+      try { child.kill(); } catch { /* already exited */ }
+    }
+  } : null);
 }
 
 async function activeCopilotLogin(cfg) {
@@ -841,18 +1057,28 @@ export async function main(argv) {
       return 0;
     }
     if (d.action === 'pause') {
-      writeState(stateDir, { status: 'paused', task: task.id, reason: d.reason, yen: { total, day } });
+      writeState(stateDir, { status: 'paused', task: task.id, reason: d.reason, yen: { total, day, task: 0 } });
       console.log('paused:', d.reason);
       await sendTelegramPing(cfg, `Agent paused before task ${task.id || '(unknown)'}: ${d.reason}`);
       return 0;
     }
-    writeState(stateDir, { status: 'running', task: task.id, step: 'opencode session', provider: cfg.provider, model, yen: { total, day } });
+    try {
+      await preflightProviderCheck(cfg);
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      recordPreflightFailure(stateDir, runsFile, task.id, cfg, reason);
+      console.error(reason);
+      await sendTelegramPing(cfg, `Agent preflight failed for ${task.id}: ${reason}`);
+      return 1;
+    }
+    writeState(stateDir, { status: 'running', task: task.id, step: 'opencode session', provider: cfg.provider, model, yen: { total, day, task: 0 } });
     await sendTelegramPing(cfg, `Agent task started: ${task.id || '(unknown)'}\nProvider/model: ${cfg.provider} / ${model}`);
     const writeSessionOutput = createSessionConsole({ stateDir, taskId: task.id, provider: cfg.provider });
     let r;
     let accountSwitch = null;
     let copilotAttempts = [];
     let initialLogin = null;
+    let governor = null;
     if (isCli) {
       initialLogin = await activeCopilotLogin(cfg);
       cfg.usageDir = stateDir;
@@ -868,17 +1094,52 @@ export async function main(argv) {
       accountSwitch = attempt.switchedAccount;
       if (attempt.switchError) console.error(`Copilot account switch was not completed: ${attempt.switchError}`);
       recordCopilotUsage(stateDir, copilotAttempts, initialLogin, accountSwitch);
-    } else r = await runOpenCode(cfg, model, prompt, writeSessionOutput);
+    } else {
+      governor = createSessionGovernor({
+        provider: cfg.provider,
+        model,
+        caps: cfg.caps,
+        yenPerUsd: cfg.yenPerUsd || 150,
+        maxTurns: cfg.maxTurns ?? 24,
+        maxRepeatErrors: cfg.maxRepeatErrors ?? 3,
+        maxSessionMs: (cfg.maxSessionMinutes ?? 20) * 60_000,
+        offPeak: !isPeak(new Date()),
+        price: cfg.price,
+        onStep: (gs) => writeState(stateDir, {
+          status: 'running', task: task.id, step: `step ${gs.steps}/${cfg.maxTurns ?? 24}`,
+          provider: cfg.provider, model, yen: { total: total + gs.yen, day: day + gs.yen, task: Math.round(gs.yen * 100) / 100 }
+        })
+      });
+      r = await runOpenCode(cfg, model, prompt, writeSessionOutput, governor);
+    }
     const cu = isCli ? parseCopilotUsage(r.out) : null;
-    const u = isCli ? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, steps: 0, lesson: 'Read only the task line and named files; report the exact diff and smallest check.' } : parseUsage(r.out);
-    const yen = isCli ? 0 : costUsd({ provider: cfg.provider, input: u.input, output: u.output, cacheRead: u.cacheRead, offPeak: !isPeak(new Date()) }) * (cfg.yenPerUsd || 150);
+    const u = isCli
+      ? { input: 0, inputMiss: 0, output: 0, visibleOutput: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0, steps: 0, lesson: cu?.lesson || '' }
+      : parseUsage(r.out);
+    const activeModel = cu?.model || model;
+    const peakNow = isPeak(new Date());
+    const runCostUsd = isCli ? 0 : costUsd({
+      provider: cfg.provider,
+      model: activeModel,
+      input: u.input + u.cacheRead + u.cacheWrite,
+      inputMiss: u.inputMiss,
+      output: u.output,
+      reasoning: u.reasoning,
+      cacheRead: u.cacheRead,
+      cacheWrite: u.cacheWrite,
+      offPeak: !peakNow,
+      price: cfg.price
+    });
+    const yen = runCostUsd * (cfg.yenPerUsd || 150);
+    const taskYen = Math.round(yen * 100) / 100;
     const notifyTaskEnd = (result, commit = null, detail = '') => {
       const lines = [
         `Agent task ended: ${task.id || '(unknown)'}`,
         `Result: ${result}`,
         `Commit: ${commit || 'none'}`,
         `Premium requests: ${cu?.premiumRequests ?? 0}`,
-        `Model: ${cu?.model || model}`,
+        `Model: ${activeModel}`,
+        `Cost: $${runCostUsd.toFixed(4)} (${taskYen} yen)`,
         `Lesson: ${u.lesson || 'none'}`
       ];
       if (detail) lines.push(`Detail: ${detail}`);
@@ -886,32 +1147,59 @@ export async function main(argv) {
     };
     total += yen; day += yen;
     const repo = cfg.projectLabel || (path.basename(cfg.repoDir).toLowerCase() === 'staging' ? path.basename(path.dirname(cfg.repoDir)) : path.basename(cfg.repoDir));
+    const tokensRecord = {
+      in: u.input,
+      inputMiss: u.inputMiss,
+      cacheRead: u.cacheRead,
+      cacheWrite: u.cacheWrite,
+      out: u.output,
+      reasoning: u.reasoning,
+      visibleOutput: u.visibleOutput
+    };
+    const baseDiff = cu ? { diffFiles: cu.filesModified?.length || 0, diffLines: (cu.linesAdded || 0) + (cu.linesRemoved || 0) } : { diffFiles: 0, diffLines: 0 };
     const runRecord = {
-      ts: new Date().toISOString(), task: task.id, taskId: task.id, projectId: cfg.projectId || undefined, project: repo, repo, repoDir: cfg.repoDir, provider: cfg.provider, model: cu?.model || model,
-      premiumRequests: cu ? cu.premiumRequests : undefined, accountSwitch, sessionId: r.sessionId, tokens: { in: u.input, out: u.output, cacheRead: u.cacheRead, cacheWrite: u.cacheWrite },
-      yen: Math.round(yen * 100) / 100, requests: cfg.provider === 'copilot' ? Math.max(1, u.steps) : undefined, durationMs: r.ms, lesson: u.lesson
+      ts: new Date().toISOString(), task: task.id, taskId: task.id, projectId: cfg.projectId || undefined, project: repo, repo, repoDir: cfg.repoDir,
+      runner: 'hub-agent', experiment: cfg.experiment || process.env.TOKEN_EXPERIMENT || undefined,
+      provider: cfg.provider, model: activeModel, route: cfg.route || undefined,
+      thinking: inferThinkingMode(cfg.provider, activeModel, cfg), peak: peakNow,
+      premiumRequests: cu ? cu.premiumRequests : undefined, accountSwitch, sessionId: r.sessionId,
+      tokens: tokensRecord,
+      costUsd: Math.round(runCostUsd * 1e6) / 1e6,
+      yen: taskYen,
+      steps: u.steps,
+      requests: cfg.provider === 'copilot' ? Math.max(1, u.steps) : undefined, durationMs: r.ms, lesson: u.lesson
     };
     const tail = (value) => String(value ?? '').slice(-4000);
-    if (r.code !== 0) {
-      const reason = `Agent command exited with code ${r.code}.`;
+    if (r.code !== 0 || governor?.state.aborted) {
+      const aborted = governor?.state.aborted;
+      const failureStage = aborted?.failureStage || 'task';
+      const nextStatus = aborted?.status || 'halted';
+      const reason = aborted?.reason || `Agent command exited with code ${r.code}.`;
       const stderr = tail(r.stderr);
-      writeState(stateDir, { status: 'halted', task: task.id, step: 'task failed', reason, failure: { stage: 'task', exitCode: r.code, stderr }, yen: { total, day } });
-      fs.appendFileSync(runsFile, JSON.stringify({ ...runRecord, result: 'fail', error: reason, stderr: stderr || undefined }) + '\n');
-      await notifyTaskEnd('halted', null, `${reason}\nRespond with /agent retry ${task.id}, /agent skip ${task.id}, or /agent stop.`);
-      return 1;
+      const transient = !aborted && isTransientFailure(`${reason}\n${stderr}`);
+      const metrics = computeRunMetrics({ tokens: tokensRecord, steps: u.steps, durationMs: r.ms, costUsdValue: runCostUsd, costYen: yen, ...baseDiff });
+      writeState(stateDir, { status: nextStatus, task: task.id, step: nextStatus === 'paused' ? 'cap paused' : 'task failed', reason, failure: { stage: failureStage, exitCode: r.code, stderr, transient }, yen: { total, day, task: taskYen } });
+      fs.appendFileSync(runsFile, JSON.stringify({ ...runRecord, metrics, result: nextStatus === 'paused' ? 'paused' : 'fail', failureStage, checkStatus: 'not-recorded', error: reason, stderr: stderr || undefined }) + '\n');
+      await notifyTaskEnd(nextStatus, null, `${reason}\nRespond with /agent retry ${task.id}, /agent skip ${task.id}, or /agent stop.`);
+      return nextStatus === 'paused' ? 0 : 1;
     }
 
     let taskCommit = null;
     let deliveredCommit = null;
     let reviewError = null;
     let checks = [];
+    let checksPassed = false;
+    let stage = 'checks';
     try {
       const files = changedTaskFiles(cfg.repoDir);
       checks = runRequiredTaskChecks(cfg.repoDir, files);
+      checksPassed = true;
+      stage = 'commit';
       taskCommit = commitStagedTask(cfg.repoDir, task.id);
       console.log(`staged commit: ${taskCommit}`);
       if (cfg.skipReview) console.log('Review capture skipped for a project without the Hub review integration.');
       else reviewError = await captureReviewBestEffort(() => captureReview(cfg, taskCommit));
+      stage = 'delivery';
       if (cfg.autoPushMain) deliveredCommit = deliverStagedTaskToMain(cfg.repoDir, taskCommit, task.id, stateDir, cfg.deliveryRepoDir);
       markLocalTaskDone(cfg.repoDir, task.id, cfg.autoPushMain ? undefined : 'Completed after checks passed.');
     } catch (error) {
@@ -923,23 +1211,29 @@ export async function main(argv) {
         commandFailure.signal ? `signal ${commandFailure.signal}` : ''
       ].filter(Boolean).join(', ');
       const pendingDelivery = Boolean(taskCommit && cfg.autoPushMain);
+      const failureStage = pendingDelivery ? 'delivery' : stage;
+      const checkStatus = checksPassed ? 'passed' : (stage === 'checks' ? 'failed' : 'not-recorded');
+      const diffStats = taskCommit ? commitDiffStats(cfg.repoDir, taskCommit) : baseDiff;
+      const metrics = computeRunMetrics({ tokens: tokensRecord, steps: u.steps, durationMs: r.ms, costUsdValue: runCostUsd, costYen: yen, ...diffStats });
       const reason = `${pendingDelivery ? 'main delivery failed' : 'task checks or commit failed'}: ${detail}${exitDetail ? ` (${exitDetail})` : ''}`;
       const currentState = readJson(path.join(stateDir, 'state.json'), {});
       writeState(stateDir, {
         ...currentState,
         status: 'halted', task: task.id, step: pendingDelivery ? 'main delivery' : 'required checks',
-        reason, failure: { stage: pendingDelivery ? 'delivery' : 'checks-or-commit', ...commandFailure },
+        reason, failure: { stage: failureStage, ...commandFailure },
         ...(pendingDelivery ? { deliveryPending: true, stagedCommit: taskCommit } : {}),
-        yen: { total, day }
+        yen: { total, day, task: taskYen }
       });
-      fs.appendFileSync(runsFile, JSON.stringify({ ...runRecord, result: pendingDelivery ? 'delivery-failed' : 'fail', error: reason, stderr: commandFailure.output || undefined, stagedCommit: taskCommit || undefined }) + '\n');
+      fs.appendFileSync(runsFile, JSON.stringify({ ...runRecord, metrics, result: pendingDelivery ? 'delivery-failed' : 'fail', failureStage, checkStatus, error: reason, stderr: commandFailure.output || undefined, stagedCommit: taskCommit || undefined }) + '\n');
       console.error(reason);
       await notifyTaskEnd('halted', taskCommit, `${reason}\nRespond with /agent retry ${task.id}, /agent skip ${task.id}, or /agent stop.`);
       return 1;
     }
     const finalCommit = deliveredCommit ?? taskCommit;
-    fs.appendFileSync(runsFile, JSON.stringify({ ...runRecord, commit: finalCommit, stagedCommit: taskCommit, result: 'done', checks, lesson: u.lesson, reviewError: reviewError || undefined }) + '\n');
-    writeState(stateDir, { status: 'running', task: task.id, step: deliveredCommit ? 'delivered to main' : 'checks passed', commit: finalCommit, yen: { total, day } });
+    const diffStats = taskCommit ? commitDiffStats(cfg.repoDir, taskCommit) : baseDiff;
+    const metrics = computeRunMetrics({ tokens: tokensRecord, steps: u.steps, durationMs: r.ms, costUsdValue: runCostUsd, costYen: yen, ...diffStats });
+    fs.appendFileSync(runsFile, JSON.stringify({ ...runRecord, metrics, commit: finalCommit, stagedCommit: taskCommit, result: 'done', failureStage: null, checkStatus: 'passed', checks, lesson: u.lesson, reviewError: reviewError || undefined }) + '\n');
+    writeState(stateDir, { status: 'running', task: task.id, step: deliveredCommit ? 'delivered to main' : 'checks passed', commit: finalCommit, yen: { total, day, task: taskYen } });
     await notifyTaskEnd('done', finalCommit, [...checks, ...(reviewError ? [reviewError] : [])].join('; '));
     if (breaker.record(r.code === 0)) {
       const reason = `${breaker.fails} failures in a row`;

@@ -20,6 +20,41 @@ test('pricing', () => {
   assert.ok(Math.abs(costUsd({ input: 1e6, cacheRead: 1e6 }) - 0.044) < 1e-9);
   assert.equal(costUsd({ ...u, provider: 'copilot' }), 0);
   assert.ok(Math.abs(costYen(u) - 792) < 1e-6);
+
+  // Explicit inputMiss (OpenCode semantics where inputMiss < cacheRead) + model-aware Flash vs Pro
+  const flash = costUsd({
+    provider: 'deepseek',
+    model: 'deepseek/deepseek-flash',
+    inputMiss: 100_000,
+    cacheRead: 900_000,
+    output: 10_000,
+    offPeak: true
+  });
+  // Flash off-peak: 0.1*0.15 + 0.9*0.003 + 0.01*0.60 = 0.015 + 0.0027 + 0.006 = 0.0237
+  assert.ok(Math.abs(flash - 0.0237) < 1e-9);
+
+  const pro = costUsd({
+    provider: 'deepseek',
+    model: 'deepseek/deepseek-v4-pro',
+    inputMiss: 100_000,
+    cacheRead: 900_000,
+    output: 10_000,
+    offPeak: true
+  });
+  // Pro off-peak: 0.1*0.66 + 0.9*0.022 + 0.01*1.98 = 0.066 + 0.0198 + 0.0198 = 0.1056
+  assert.ok(Math.abs(pro - 0.1056) < 1e-9);
+
+  // Custom price table works for future providers (e.g. Gemini paid)
+  const custom = costUsd({
+    provider: 'gemini',
+    model: 'gemini-pro',
+    inputMiss: 1e6,
+    cacheRead: 0,
+    output: 1e6,
+    offPeak: true,
+    price: { hit: 0.1, miss: 1.0, out: 4.0, peakDiscount: 1 }
+  });
+  assert.ok(Math.abs(custom - 5.0) < 1e-9);
 });
 test('schedule JST', () => {
   // Mon 2026-12-07 11:00 JST = 02:00Z -> peak
@@ -67,11 +102,26 @@ test('breaker', () => {
   assert.equal(b.record(false), true);
 });
 
-import { parseUsage, buildPrompt, parseArgs, isAllowanceFailure, readCopilotSessionErrors, runCopilotWithFallback, blockStillOpenTask, commitStagedTask, collectProcessOutput, createSessionConsole, hasInteractiveDesktop, sendTelegramPing, captureReviewBestEffort, validateStagingWorktree, writeState, recordPreflightFailure, deliverStagedTaskToMain, recoverPendingDelivery, runRequiredTaskChecks, boardTaskIsDone, commandFailureDetails, resolvePnpmCommand, mergeBoardQueues, main } from './runner.mjs';
+import { parseUsage, inferThinkingMode, computeRunMetrics, isTransientFailure, createSessionGovernor, preflightProviderCheck, buildPrompt, parseArgs, isAllowanceFailure, readCopilotSessionErrors, runCopilotWithFallback, blockStillOpenTask, commitStagedTask, collectProcessOutput, createSessionConsole, hasInteractiveDesktop, sendTelegramPing, captureReviewBestEffort, validateStagingWorktree, writeState, recordPreflightFailure, deliverStagedTaskToMain, recoverPendingDelivery, runRequiredTaskChecks, boardTaskIsDone, commandFailureDetails, resolvePnpmCommand, mergeBoardQueues, main } from './runner.mjs';
 test('runner helpers', () => {
-  const out = '{"type":"step_finish","part":{"type":"step-finish","tokens":{"input":100,"output":50,"cache":{"read":10,"write":5}}}}\nnoise\n{"type":"text","part":{"type":"text","text":"x\\nlesson here"}}';
+  const out = '{"type":"step_finish","part":{"type":"step-finish","tokens":{"input":100,"output":50,"reasoning":25,"cache":{"read":900,"write":0}}}}\nnoise\n{"type":"text","part":{"type":"text","text":"x\\nlesson here"}}';
   const u = parseUsage(out);
-  assert.deepEqual([u.input, u.output, u.cacheRead, u.cacheWrite, u.lesson], [100, 50, 10, 5, 'lesson here']);
+  assert.deepEqual([u.input, u.inputMiss, u.output, u.visibleOutput, u.reasoning, u.cacheRead, u.cacheWrite, u.lesson], [100, 100, 75, 50, 25, 900, 0, 'lesson here']);
+  const metrics = computeRunMetrics({
+    tokens: { inputMiss: u.inputMiss, cacheRead: u.cacheRead, cacheWrite: u.cacheWrite, out: u.output, reasoning: u.reasoning },
+    steps: u.steps,
+    durationMs: 12000,
+    costUsdValue: 0.0012,
+    costYen: 0.18,
+    diffFiles: 1,
+    diffLines: 10
+  });
+  assert.equal(metrics.cacheHitPct, 90);
+  assert.equal(metrics.reasoningPct, 33.3);
+  assert.equal(metrics.tokensPerDiffLine, 17.5);
+  assert.equal(inferThinkingMode('deepseek', 'deepseek/deepseek-flash'), 'off');
+  assert.equal(inferThinkingMode('deepseek', 'deepseek/deepseek-flash-thinking'), 'on');
+  assert.equal(inferThinkingMode('deepseek', 'deepseek/pro-low'), 'low');
   assert.match(buildPrompt('{{REPO}}|{{TASK}}', 'R', ' T '), /^R\|T$/);
   assert.equal(parseArgs(['--dry-run', '--config', 'c']).dryRun, true);
   assert.deepEqual(parseArgs(['--recover-delivery', '--config', 'c']), { dryRun: false, stop: false, recoverDelivery: true, config: 'c' });
@@ -864,4 +914,62 @@ test('Telegram notification failures are surfaced without losing the run failure
   assert.equal(await ping, false);
   assert.deepEqual(logs, []);
   assert.match(errors[0], /Telegram offline/);
+});
+
+test('session governor enforces turn cap, live perTask budget pause, and repeat-error loop breaker', () => {
+  const stepLine = (input = 1000, output = 100, read = 0) => JSON.stringify({
+    type: 'step_finish',
+    part: { type: 'step-finish', tokens: { input, output, cache: { read, write: 0 } } }
+  });
+
+  // Turn cap
+  const gTurns = createSessionGovernor({ provider: 'deepseek', model: 'deepseek/deepseek-flash', maxTurns: 2, caps: { perTask: 500 } });
+  assert.equal(gTurns.feedLine(stepLine()), null);
+  assert.deepEqual(gTurns.feedLine(stepLine())?.failureStage, 'loop-breaker');
+
+  // Live budget cap pauses with status=paused
+  const gBudget = createSessionGovernor({ provider: 'deepseek', model: 'deepseek/deepseek-v4-pro', maxTurns: 24, caps: { perTask: 1 }, yenPerUsd: 150, offPeak: true });
+  // 100k miss * 0.66/1M = $0.066 = 9.9 yen > 1 yen cap
+  const budgetAbort = gBudget.feedLine(stepLine(100_000, 100, 0));
+  assert.equal(budgetAbort?.failureStage, 'budget');
+  assert.equal(budgetAbort?.status, 'paused');
+
+  // Repeat-error loop breaker resets on success and aborts on 3 identical errors
+  const gLoop = createSessionGovernor({ provider: 'deepseek', model: 'deepseek/deepseek-flash', maxRepeatErrors: 3 });
+  const errLine = JSON.stringify({ type: 'error', error: { message: 'ENOENT: missing file.ts' } });
+  const okLine = JSON.stringify({ part: { type: 'tool-result', state: { status: 'completed' } } });
+  assert.equal(gLoop.feedLine(errLine), null);
+  assert.equal(gLoop.feedLine(errLine), null);
+  assert.equal(gLoop.feedLine(okLine), null);
+  assert.equal(gLoop.feedLine(errLine), null);
+  assert.equal(gLoop.feedLine(errLine), null);
+  assert.equal(gLoop.feedLine(errLine)?.failureStage, 'loop-breaker');
+});
+
+test('preflightProviderCheck validates DeepSeek key and balance floor and detects transient errors', async () => {
+  assert.equal(isTransientFailure('HTTP 503 service unavailable'), true);
+  assert.equal(isTransientFailure('vitest assertion failed'), false);
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-agent-preflight-check-'));
+  try {
+    await assert.rejects(
+      () => preflightProviderCheck({ repoDir: dir, provider: 'deepseek' }, fetch, {}),
+      /DEEPSEEK_API_KEY is missing/
+    );
+    await assert.rejects(
+      () => preflightProviderCheck(
+        { repoDir: dir, provider: 'deepseek', minBalanceUSD: 1.0 },
+        async () => ({ ok: true, json: async () => ({ balance_infos: [{ currency: 'USD', total_balance: '0.50' }] }) }),
+        { DEEPSEEK_API_KEY: 'sk-test' }
+      ),
+      /below floor/
+    );
+    await preflightProviderCheck(
+      { repoDir: dir, provider: 'deepseek', minBalanceUSD: 0.25 },
+      async () => ({ ok: true, json: async () => ({ balance_infos: [{ currency: 'USD', total_balance: '2.50' }] }) }),
+      { DEEPSEEK_API_KEY: 'sk-test' }
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
