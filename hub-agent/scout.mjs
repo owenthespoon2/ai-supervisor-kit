@@ -64,8 +64,10 @@ export function harvestTaskContext(repoDir, taskLine, maxFiles = 10) {
       if (low.includes(kw)) score += 6;
     }
     if (score > 0) {
-      if (low.startsWith('apps/hub/src/lib/server/')) score += 4;
-      if (low.endsWith('.test.ts') || low.endsWith('.test.mjs')) score += 2;
+      if (low.startsWith('apps/hub/src/lib/server/')) score += 6;
+      else if (low.startsWith('apps/hub/src/lib/') && !low.includes('/components/')) score += 5;
+      else if (low.startsWith('apps/hub/src/routes/') && low.endsWith('+page.server.ts')) score += 4;
+      if (low.endsWith('.test.ts') || low.endsWith('.test.mjs')) score -= 3;
       if (low.startsWith('docs/')) score += 1;
       scored.push({ rel, score });
     }
