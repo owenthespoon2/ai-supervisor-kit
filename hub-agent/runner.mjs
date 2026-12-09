@@ -129,13 +129,52 @@ export function collectProcessOutput(child, startedAt = Date.now(), write = (chu
   });
 }
 
+export function hasInteractiveDesktop(platform = process.platform, env = process.env) {
+  return platform === 'win32' && /^(console|rdp-tcp#\d+)$/i.test(String(env.SESSIONNAME || ''));
+}
+
+function launchWindowsTerminal(logPath, title) {
+  const command = `Get-Content -LiteralPath '${logPath.replace(/'/g, "''")}' -Wait -Encoding UTF8`;
+  return spawn('wt.exe', [
+    '-w', 'new', 'new-tab', '--title', title,
+    'powershell.exe', '-NoLogo', '-NoProfile', '-NoExit', '-Command', command
+  ], { stdio: 'ignore', windowsHide: true });
+}
+
+export function createSessionConsole({
+  stateDir, taskId, provider,
+  platform = process.platform, env = process.env,
+  launcher = launchWindowsTerminal,
+  writeStdout = (chunk) => process.stdout.write(chunk)
+}) {
+  if (!hasInteractiveDesktop(platform, env)) return writeStdout;
+  const logPath = path.join(stateDir, `session-${randomUUID()}.log`);
+  const title = `Hub Agent - ${String(taskId || 'task').replace(/[\r\n]/g, ' ').slice(0, 100)}`;
+  fs.writeFileSync(logPath, `Hub Agent session: ${provider} / ${taskId || '(unknown)'}\r\n`);
+  let terminal;
+  try {
+    terminal = launcher(logPath, title);
+  } catch (error) {
+    console.error(`[agent console] Could not open Windows Terminal: ${error instanceof Error ? error.message : String(error)}`);
+    return writeStdout;
+  }
+  terminal?.once?.('error', (error) => {
+    console.error(`[agent console] Could not open Windows Terminal: ${error.message}`);
+  });
+  return (chunk) => {
+    const text = String(chunk);
+    fs.appendFileSync(logPath, text);
+    writeStdout(text);
+  };
+}
+
 /** Model for a task: DESIGN- tasks use config.designModel, else config.model (default auto). */
 export function copilotModel(cfg, taskId) {
   if (/^DESIGN-/.test(taskId || '')) return cfg.designModel || 'gpt-6-luna';
   return cfg.model || 'auto';
 }
 
-function runCopilot(cfg, model, prompt) {
+function runCopilot(cfg, model, prompt, write) {
   if (process.platform === 'win32') prompt = '"' + shellSafePrompt(prompt) + '"';
   const sessionId = randomUUID();
   const usageDir = cfg.usageDir || path.resolve('.');
@@ -144,7 +183,7 @@ function runCopilot(cfg, model, prompt) {
   cfg.onCopilotSession?.(sessionId);
   const t0 = Date.now();
   const p = spawn('copilot', ['-p', prompt, '--model', model, '--session-id', sessionId, '--usage-output-file', usageFile, '--output-format', 'json', '--no-ask-user', '--allow-all'], { cwd: cfg.repoDir, shell: process.platform === 'win32', windowsHide: true });
-  return collectProcessOutput(p, t0).then((result) => ({ ...result, sessionId, usageFile }));
+  return collectProcessOutput(p, t0, write).then((result) => ({ ...result, sessionId, usageFile }));
 }
 
 const readJson = (p, d) => { try { return JSON.parse(fs.readFileSync(p, 'utf8')); } catch { return d; } };
@@ -315,6 +354,48 @@ function boardTaskIsDoneText(text, taskId) {
   return new RegExp(`^\\s*- \\[x\\] \\*\\*${escaped}(?:\\s|\\*|:)`, 'm').test(text);
 }
 
+function mergeSingleLineChange(baseText, currentText, incomingText) {
+  const base = baseText.split('\n');
+  const incoming = incomingText.split('\n');
+  let start = 0;
+  while (start < base.length && start < incoming.length && base[start] === incoming[start]) start++;
+  let end = 0;
+  while (end < base.length - start && end < incoming.length - start &&
+    base[base.length - 1 - end] === incoming[incoming.length - 1 - end]) end++;
+  const removed = base.slice(start, base.length - end);
+  const added = incoming.slice(start, incoming.length - end);
+  if (removed.length !== 1 || added.length !== 1) {
+    throw new Error('Only one-line docs/INDEX.md replacements can be merged automatically.');
+  }
+
+  const current = currentText.split('\n');
+  const oldLines = current.reduce((matches, line, index) => line === removed[0] ? [...matches, index] : matches, []);
+  const newCount = current.filter((line) => line === added[0]).length;
+  if (oldLines.length === 0 && newCount === 1) return currentText;
+  if (oldLines.length !== 1 || newCount !== 0) {
+    throw new Error('The docs/INDEX.md entry overlaps with a main edit.');
+  }
+  current[oldLines[0]] = added[0];
+  return current.join('\n');
+}
+
+function resolveIndexEntryConflict(repoDir, taskCommit, deliveryRepoDir, env) {
+  const unresolved = git(deliveryRepoDir, ['diff', '--name-only', '--diff-filter=U'], { env })
+    .split(/\r?\n/).filter(Boolean);
+  if (unresolved.length !== 1 || unresolved[0] !== 'docs/INDEX.md') return false;
+
+  const baseText = execHidden('git', ['show', `${taskCommit}^:docs/INDEX.md`], { cwd: repoDir, encoding: 'utf8' });
+  const incomingText = execHidden('git', ['show', `${taskCommit}:docs/INDEX.md`], { cwd: repoDir, encoding: 'utf8' });
+  const currentText = execHidden('git', ['show', ':2:docs/INDEX.md'], { cwd: deliveryRepoDir, env, encoding: 'utf8' });
+  const merged = mergeSingleLineChange(baseText, currentText, incomingText);
+  const blob = execHidden('git', ['hash-object', '-w', '--stdin'], {
+    cwd: deliveryRepoDir, env, input: merged, encoding: 'utf8'
+  }).trim();
+  execHidden('git', ['update-index', '--force-remove', '--', 'docs/INDEX.md'], { cwd: deliveryRepoDir, env });
+  execHidden('git', ['update-index', '--add', '--cacheinfo', `100644,${blob},docs/INDEX.md`], { cwd: deliveryRepoDir, env });
+  return true;
+}
+
 function findDeliveredTaskCommit(stagingRepoDir, deliveryRepoDir, base, taskCommit, taskId) {
   const stagedSubject = git(stagingRepoDir, ['show', '-s', '--format=%s', taskCommit]);
   const candidates = git(deliveryRepoDir, ['log', '--format=%H%x09%s', base])
@@ -326,18 +407,31 @@ function findDeliveredTaskCommit(stagingRepoDir, deliveryRepoDir, base, taskComm
 
   const board = git(deliveryRepoDir, ['show', `${base}:BOARD.md`]);
   if (!boardTaskIsDoneText(board, taskId)) throw new Error(`Main has a matching task commit but ${taskId} is not marked done.`);
-  const patch = execHidden('git', ['diff', '--binary', `${taskCommit}^`, taskCommit, '--', '.', ':(exclude)BOARD.md'], {
+  const patch = execHidden('git', ['diff', '--binary', `${taskCommit}^`, taskCommit, '--', '.', ':(exclude)BOARD.md', ':(exclude)docs/INDEX.md'], {
     cwd: stagingRepoDir, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024
   });
-  if (!patch.trim()) throw new Error(`The staged commit for ${taskId} has no task changes to verify.`);
+  const indexPatch = execHidden('git', ['diff', '--binary', `${taskCommit}^`, taskCommit, '--', 'docs/INDEX.md'], {
+    cwd: stagingRepoDir, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024
+  });
+  if (!patch.trim() && !indexPatch.trim()) throw new Error(`The staged commit for ${taskId} has no task changes to verify.`);
 
   const indexFile = path.join(os.tmpdir(), `hub-agent-verify-index-${randomUUID()}`);
   const env = { ...process.env, GIT_INDEX_FILE: indexFile };
   try {
     git(deliveryRepoDir, ['read-tree', `${candidates[0]}^{tree}`], { env });
-    execHidden('git', ['apply', '--cached', '--reverse', '--check', '--3way'], {
-      cwd: deliveryRepoDir, env, input: patch, stdio: 'pipe'
-    });
+    if (patch.trim()) {
+      execHidden('git', ['apply', '--cached', '--reverse', '--check', '--3way'], {
+        cwd: deliveryRepoDir, env, input: patch, stdio: 'pipe'
+      });
+    }
+    if (indexPatch.trim()) {
+      const baseText = execHidden('git', ['show', `${taskCommit}^:docs/INDEX.md`], { cwd: stagingRepoDir, encoding: 'utf8' });
+      const incomingText = execHidden('git', ['show', `${taskCommit}:docs/INDEX.md`], { cwd: stagingRepoDir, encoding: 'utf8' });
+      const currentText = execHidden('git', ['show', `${candidates[0]}:docs/INDEX.md`], { cwd: deliveryRepoDir, encoding: 'utf8' });
+      if (mergeSingleLineChange(baseText, currentText, incomingText) !== currentText) {
+        throw new Error(`Main is missing the staged docs/INDEX.md change for ${taskId}.`);
+      }
+    }
   } catch {
     throw new Error(`Main has a matching commit for ${taskId}, but its staged changes could not be verified.`);
   } finally {
@@ -376,7 +470,13 @@ export function deliverStagedTaskToMain(repoDir, taskCommit, taskId, stateDir, d
     const patch = execHidden('git', ['diff', '--binary', `${taskCommit}^`, taskCommit], {
       cwd: repoDir, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024
     });
-    if (patch.trim()) execHidden('git', ['apply', '--cached', '--3way'], { cwd: deliveryRepoDir, env, input: patch, stdio: 'pipe' });
+    if (patch.trim()) {
+      try {
+        execHidden('git', ['apply', '--cached', '--3way'], { cwd: deliveryRepoDir, env, input: patch, stdio: 'pipe' });
+      } catch (error) {
+        if (!resolveIndexEntryConflict(repoDir, taskCommit, deliveryRepoDir, env)) throw error;
+      }
+    }
 
     const board = git(deliveryRepoDir, ['show', ':BOARD.md'], { env });
     const updatedBoard = markBoardTaskDone(board, taskId);
@@ -452,11 +552,11 @@ export async function captureReviewBestEffort(capture, log = console.error) {
   }
 }
 
-function runOpenCode(cfg, model, prompt) {
+function runOpenCode(cfg, model, prompt, write) {
   if (process.platform === 'win32') prompt = '"' + shellSafePrompt(prompt) + '"';
   const t0 = Date.now();
   const p = spawn('opencode', ['--standalone', 'run', '--format', 'json', '--auto', '-m', model, prompt], { cwd: cfg.repoDir, shell: process.platform === 'win32', windowsHide: true });
-  return collectProcessOutput(p, t0);
+  return collectProcessOutput(p, t0, write);
 }
 
 async function activeCopilotLogin(cfg) {
@@ -589,6 +689,7 @@ export async function main(argv) {
 
     writeState(stateDir, { status: 'running', task: task.id, step: 'opencode session', provider: cfg.provider, model, yen: { total, day } });
     await sendTelegramPing(cfg, `Agent task started: ${task.id || '(unknown)'}\nProvider/model: ${cfg.provider} / ${model}`);
+    const writeSessionOutput = createSessionConsole({ stateDir, taskId: task.id, provider: cfg.provider });
     let r;
     let accountSwitch = null;
     let copilotAttempts = [];
@@ -600,7 +701,7 @@ export async function main(argv) {
         status: 'running', task: task.id, step: 'Copilot CLI session', provider: cfg.provider, model, copilotSessionId, yen: { total, day }
       });
       const attempt = await runCopilotWithFallback(
-        cfg, model, prompt, runCopilot, fetch, console.log,
+        cfg, model, prompt, (runCfg, runModel, runPrompt) => runCopilot(runCfg, runModel, runPrompt, writeSessionOutput), fetch, console.log,
         (login) => sendTelegramPing(cfg, `Copilot account switch: active account is ${login}; retrying task ${task.id || '(unknown)'}.`)
       );
       r = attempt.result;
@@ -608,7 +709,7 @@ export async function main(argv) {
       accountSwitch = attempt.switchedAccount;
       if (attempt.switchError) console.error(`Copilot account switch was not completed: ${attempt.switchError}`);
       recordCopilotUsage(stateDir, copilotAttempts, initialLogin, accountSwitch);
-    } else r = await runOpenCode(cfg, model, prompt);
+    } else r = await runOpenCode(cfg, model, prompt, writeSessionOutput);
     const cu = isCli ? parseCopilotUsage(r.out) : null;
     const u = isCli ? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, steps: 0, lesson: 'Read only the task line and named files; report the exact diff and smallest check.' } : parseUsage(r.out);
     const yen = isCli ? 0 : costUsd({ provider: cfg.provider, input: u.input, output: u.output, cacheRead: u.cacheRead, offPeak: !isPeak(new Date()) }) * (cfg.yenPerUsd || 150);

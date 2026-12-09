@@ -18,3 +18,7 @@ Not done / verify next:
 - Windows runner child processes use `windowsHide`; task delivery uses `git apply --cached --3way` so non-overlapping edits on `main` can be preserved. Real conflicts remain halted with the staged task commit intact.
 - Default model `auto`; tasks whose id starts with `DESIGN-` use config `designModel` (default `gpt-6-luna`). The CLI has `view` and `powershell` tools so design tasks can screenshot and self-check.
 - parseCopilotUsage reads the JSONL: last line is the `result` event (premiumRequests, codeChanges); assistant events carry `model`. runs.jsonl records `premiumRequests` and `model`; yen = 0. Tested with a fixture only, no real call yet.
+- Delivery can merge a single changed docs index entry beside an adjacent main edit; overlapping entries and other real conflicts remain halted for review.
+
+## Session terminal
+On an interactive Windows `Console` or `RDP-Tcp` session, the runner opens one Windows Terminal window per started Copilot CLI or OpenCode task session and tails that session's output log in the state directory. The console is opened once outside Copilot's account-retry loop, so retries reuse the same window; polls and unrelated Hub requests do not start one. `--dry-run` and sessions without an interactive desktop remain windowless. The existing Copilot session ID/live-view endpoint and `runs.jsonl` result format are unchanged. Verify with `node --test hub-agent.test.mjs`, the Hub type check, and a GET of `/api/ai/agent-live`.

@@ -66,7 +66,7 @@ test('breaker', () => {
   assert.equal(b.record(false), true);
 });
 
-import { parseUsage, buildPrompt, parseArgs, isAllowanceFailure, readCopilotSessionErrors, runCopilotWithFallback, blockStillOpenTask, commitStagedTask, collectProcessOutput, sendTelegramPing, captureReviewBestEffort, validateStagingWorktree, writeState, recordPreflightFailure, deliverStagedTaskToMain, runRequiredTaskChecks, boardTaskIsDone, commandFailureDetails, resolvePnpmCommand } from './runner.mjs';
+import { parseUsage, buildPrompt, parseArgs, isAllowanceFailure, readCopilotSessionErrors, runCopilotWithFallback, blockStillOpenTask, commitStagedTask, collectProcessOutput, createSessionConsole, hasInteractiveDesktop, sendTelegramPing, captureReviewBestEffort, validateStagingWorktree, writeState, recordPreflightFailure, deliverStagedTaskToMain, runRequiredTaskChecks, boardTaskIsDone, commandFailureDetails, resolvePnpmCommand } from './runner.mjs';
 test('runner helpers', () => {
   const out = '{"type":"step_finish","part":{"type":"step-finish","tokens":{"input":100,"output":50,"cache":{"read":10,"write":5}}}}\nnoise\n{"type":"text","part":{"type":"text","text":"x\\nlesson here"}}';
   const u = parseUsage(out);
@@ -325,6 +325,59 @@ test('runner output is forwarded as child stdout and stderr arrive', async () =>
   assert.equal(result.code, 0);
 });
 
+test('one task session terminal streams initial and retry output into the same window', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-agent-console-'));
+  const launches = [];
+  try {
+    assert.equal(hasInteractiveDesktop('win32', { SESSIONNAME: 'Console' }), true);
+    assert.equal(hasInteractiveDesktop('win32', { SESSIONNAME: 'Services' }), false);
+    const write = createSessionConsole({
+      stateDir: dir,
+      taskId: 'TASK-1',
+      provider: 'copilot-cli',
+      platform: 'win32',
+      env: { SESSIONNAME: 'Console' },
+      launcher: (logPath, title) => {
+        launches.push({ logPath, title });
+        return new EventEmitter();
+      },
+      writeStdout: () => {}
+    });
+    for (const output of ['first attempt\n', 'retry output\n']) {
+      const child = new EventEmitter();
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      const done = collectProcessOutput(child, Date.now(), write);
+      child.stdout.write(output);
+      child.emit('close', 0);
+      await done;
+    }
+    assert.equal(launches.length, 1);
+    assert.match(launches[0].title, /TASK-1/);
+    const log = fs.readFileSync(launches[0].logPath, 'utf8');
+    assert.match(log, /Hub Agent session: copilot-cli \/ TASK-1/);
+    assert.match(log, /first attempt\nretry output\n/);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('session terminal is optional without an interactive desktop', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-agent-no-console-'));
+  let launches = 0;
+  try {
+    createSessionConsole({
+      stateDir: dir,
+      taskId: 'TASK-1',
+      provider: 'deepseek',
+      platform: 'win32',
+      env: { SESSIONNAME: 'Services' },
+      launcher: () => { launches++; },
+      writeStdout: () => {}
+    });
+    assert.equal(launches, 0);
+    assert.deepEqual(fs.readdirSync(dir), []);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('required checks run the changed Hub tests and type-check before delivery', () => {
   const calls = [];
   const check = runRequiredTaskChecks('C:\\repo', ['apps/hub/src/lib/example.test.ts', 'apps/hub/src/lib/example.ts'], (command, args) => {
@@ -467,6 +520,60 @@ test('delivery imports staging-only base blobs and preserves concurrent main ind
     assert.equal(f.gitAt(f.origin, '--git-dir', f.origin, 'branch', '--list'), '* main');
     assert.equal(f.gitAt(f.stage, 'rev-parse', 'HEAD'), taskCommit);
     assert.equal(f.gitAt(f.stage, 'status', '--porcelain'), '');
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test('delivery merges adjacent main and task docs index entries and verifies a retry', () => {
+  const f = initDeliveryFixture(false, false, true);
+  try {
+    const stageIndexPath = path.join(f.stage, 'docs', 'INDEX.md');
+    let index = fs.readFileSync(stageIndexPath, 'utf8').replace('- last entry', '- task last entry');
+    fs.writeFileSync(stageIndexPath, index);
+    f.gitAt(f.stage, 'add', 'docs/INDEX.md');
+    f.gitAt(f.stage, 'commit', '-m', 'feat(agent): TASK-1 staged task');
+    const taskCommit = f.gitAt(f.stage, 'rev-parse', 'HEAD');
+
+    const mainIndexPath = path.join(f.seed, 'docs', 'INDEX.md');
+    index = fs.readFileSync(mainIndexPath, 'utf8').replace('- middle entry', '- main middle entry');
+    fs.writeFileSync(mainIndexPath, index);
+    f.gitAt(f.seed, 'add', 'docs/INDEX.md');
+    f.gitAt(f.seed, 'commit', '-m', 'concurrent main index update');
+    f.gitAt(f.seed, 'push', 'origin', 'main');
+
+    const stateDir = path.join(f.root, 'state');
+    const delivered = deliverStagedTaskToMain(f.stage, taskCommit, 'TASK-1', stateDir, f.seed);
+    const mainIndex = f.gitAt(f.origin, '--git-dir', f.origin, 'show', 'main:docs/INDEX.md');
+    assert.match(mainIndex, /- main middle entry/);
+    assert.match(mainIndex, /- task last entry/);
+    assert.doesNotMatch(mainIndex, /<<<<<<<|=======|>>>>>>>/);
+
+    const stateFile = path.join(stateDir, 'state.json');
+    const state = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+    delete state.deliveryCommit;
+    fs.writeFileSync(stateFile, JSON.stringify(state));
+    assert.equal(deliverStagedTaskToMain(f.stage, taskCommit, 'TASK-1', stateDir, f.seed), delivered);
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test('delivery keeps overlapping docs index edits halted', () => {
+  const f = initDeliveryFixture(false, false, true);
+  try {
+    const stageIndexPath = path.join(f.stage, 'docs', 'INDEX.md');
+    fs.writeFileSync(stageIndexPath, fs.readFileSync(stageIndexPath, 'utf8').replace('- middle entry', '- task middle entry'));
+    f.gitAt(f.stage, 'add', 'docs/INDEX.md');
+    f.gitAt(f.stage, 'commit', '-m', 'feat(agent): TASK-1 staged task');
+    const taskCommit = f.gitAt(f.stage, 'rev-parse', 'HEAD');
+
+    const mainIndexPath = path.join(f.seed, 'docs', 'INDEX.md');
+    fs.writeFileSync(mainIndexPath, fs.readFileSync(mainIndexPath, 'utf8').replace('- middle entry', '- main middle entry'));
+    f.gitAt(f.seed, 'add', 'docs/INDEX.md');
+    f.gitAt(f.seed, 'commit', '-m', 'concurrent main index update');
+    f.gitAt(f.seed, 'push', 'origin', 'main');
+
+    assert.throws(() => deliverStagedTaskToMain(f.stage, taskCommit, 'TASK-1', null, f.seed), /docs\/INDEX|conflict|overlaps/i);
+    assert.equal(f.gitAt(f.stage, 'rev-parse', 'HEAD'), taskCommit);
+    assert.equal(f.gitAt(f.stage, 'status', '--porcelain'), '');
+    assert.match(f.gitAt(f.origin, '--git-dir', f.origin, 'show', 'main:docs/INDEX.md'), /- main middle entry/);
   } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
 });
 
