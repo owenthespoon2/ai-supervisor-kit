@@ -1075,3 +1075,10 @@ test('session governor idle watchdog aborts frozen silent processes and kills th
   assert.equal(res.code, 1);
   assert.ok(ticks >= 2);
 });
+
+test('mergeBoardQueues tolerates duplicate completed [x] tasks while rejecting open duplicates', () => {
+  const main = '- [x] **OLD-1:** Done A\n- [x] **OLD-1:** Done B\n- [ ] **NEW-1:** Open\n';
+  const staging = '- [x] **OLD-1:** Done A\n';
+  assert.match(mergeBoardQueues(main, staging), /\*\*NEW-1:\*\*/);
+  assert.throws(() => mergeBoardQueues('- [ ] **DUP-1:** A\n- [ ] **DUP-1:** B\n', staging), /duplicate task DUP-1/);
+});

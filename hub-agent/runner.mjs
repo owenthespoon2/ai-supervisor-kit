@@ -599,7 +599,10 @@ export function mergeBoardQueues(mainText, stagingText) {
     for (const line of lines) {
       const id = boardTaskId(line);
       if (!id) continue;
-      if (byId.has(id)) throw new Error(`BOARD queue mismatch: ${label} has duplicate task ${id}.`);
+      if (byId.has(id)) {
+        if (boardTaskLineStatus(byId.get(id)) === 'x' && boardTaskLineStatus(line) === 'x') continue;
+        throw new Error(`BOARD queue mismatch: ${label} has duplicate task ${id}.`);
+      }
       byId.set(id, line);
     }
   }
@@ -960,15 +963,34 @@ export function buildOpenCodeEnv(cfg, model = cfg?.model, baseEnv = process.env,
   return env;
 }
 
-function runOpenCode(cfg, model, prompt, write, governor = null) {
+function runOpenCode(cfg, model, prompt, write, governor = null, liveLogPath = null, onSessionId = null) {
   if (process.platform === 'win32') prompt = '"' + shellSafePrompt(prompt) + '"';
+  if (liveLogPath) {
+    fs.mkdirSync(path.dirname(liveLogPath), { recursive: true });
+    fs.writeFileSync(liveLogPath, '');
+  }
+  let seenSession = '';
   const t0 = Date.now();
   const env = buildOpenCodeEnv(cfg, model);
-  const p = spawn('opencode', ['--standalone', 'run', '--format', 'json', '--auto', '-m', model, prompt], { cwd: cfg.repoDir, env, stdio: ['ignore', 'pipe', 'pipe'], shell: process.platform === 'win32', windowsHide: true });
-  return collectProcessOutput(p, t0, write, governor ? (line, child) => {
-    const decision = governor.feedLine(line);
-    if (decision) killProcessTree(child);
-  } : null, governor ? {
+  const p = spawn('opencode', ['--standalone', 'run', '--format', 'json', '--thinking', '--auto', '-m', model, prompt], { cwd: cfg.repoDir, env, stdio: ['ignore', 'pipe', 'pipe'], shell: process.platform === 'win32', windowsHide: true });
+  return collectProcessOutput(p, t0, write, (line, child) => {
+    if (liveLogPath && line.trim()) {
+      try { fs.appendFileSync(liveLogPath, line + '\n'); } catch { /* best-effort live log */ }
+    }
+    if (!seenSession && onSessionId && line.trim().startsWith('{')) {
+      try {
+        const ev = JSON.parse(line);
+        if (typeof ev.sessionID === 'string' && ev.sessionID) {
+          seenSession = ev.sessionID;
+          onSessionId(seenSession);
+        }
+      } catch { /* partial or non-json */ }
+    }
+    if (governor) {
+      const decision = governor.feedLine(line);
+      if (decision) killProcessTree(child);
+    }
+  }, governor ? {
     onTick: (child, lastActivityAt, now) => {
       if (governor.checkWatchdog(now, lastActivityAt)) killProcessTree(child);
     }
@@ -1141,6 +1163,12 @@ export async function main(argv) {
       if (attempt.switchError) console.error(`Copilot account switch was not completed: ${attempt.switchError}`);
       recordCopilotUsage(stateDir, copilotAttempts, initialLogin, accountSwitch);
     } else {
+      let opencodeSessionId = '';
+      const liveLogPath = path.join(stateDir, 'opencode-live.jsonl');
+      writeState(stateDir, {
+        status: 'running', task: task.id, step: 'starting opencode',
+        provider: cfg.provider, model, yen: { total, day, task: 0 }
+      });
       governor = createSessionGovernor({
         provider: cfg.provider,
         model,
@@ -1154,10 +1182,18 @@ export async function main(argv) {
         price: cfg.price,
         onStep: (gs) => writeState(stateDir, {
           status: 'running', task: task.id, step: `step ${gs.steps}/${cfg.maxTurns ?? 24}`,
-          provider: cfg.provider, model, yen: { total: total + gs.yen, day: day + gs.yen, task: Math.round(gs.yen * 100) / 100 }
+          provider: cfg.provider, model, ...(opencodeSessionId ? { opencodeSessionId } : {}),
+          yen: { total: total + gs.yen, day: day + gs.yen, task: Math.round(gs.yen * 100) / 100 }
         })
       });
-      r = await runOpenCode(cfg, model, prompt, writeSessionOutput, governor);
+      r = await runOpenCode(cfg, model, prompt, writeSessionOutput, governor, liveLogPath, (sid) => {
+        opencodeSessionId = sid;
+        writeState(stateDir, {
+          status: 'running', task: task.id, step: `step ${governor.state.steps}/${cfg.maxTurns ?? 24}`,
+          provider: cfg.provider, model, opencodeSessionId: sid,
+          yen: { total: total + governor.state.yen, day: day + governor.state.yen, task: Math.round(governor.state.yen * 100) / 100 }
+        });
+      });
     }
     const cu = isCli ? parseCopilotUsage(r.out) : null;
     const u = isCli
