@@ -3,7 +3,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { execFileSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { costUsd } from './pricing.mjs';
@@ -38,10 +38,11 @@ export function commandFailureDetails(error) {
 }
 
 export function parseArgs(argv) {
-  const a = { dryRun: false, stop: false, config: null };
+  const a = { dryRun: false, stop: false, recoverDelivery: false, config: null };
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === '--dry-run') a.dryRun = true;
     else if (argv[i] === '--stop') a.stop = true;
+    else if (argv[i] === '--recover-delivery') a.recoverDelivery = true;
     else if (argv[i] === '--config') a.config = argv[++i];
   }
   return a;
@@ -407,6 +408,28 @@ function findDeliveredTaskCommit(stagingRepoDir, deliveryRepoDir, base, taskComm
 
   const board = git(deliveryRepoDir, ['show', `${base}:BOARD.md`]);
   if (!boardTaskIsDoneText(board, taskId)) throw new Error(`Main has a matching task commit but ${taskId} is not marked done.`);
+  const message = git(deliveryRepoDir, ['show', '-s', '--format=%B', candidates[0]]);
+  const stagedCommitTrailer = message.match(/^Staged-Commit: ([0-9a-f]{40})$/m)?.[1];
+  const patchHashTrailer = message.match(/^Staged-Patch-SHA256: ([0-9a-f]{64})$/m)?.[1];
+  const checksPassed = /^Delivery-Checks: passed$/m.test(message);
+  if (stagedCommitTrailer || patchHashTrailer || checksPassed) {
+    const stagedPatch = execHidden('git', ['diff', '--binary', `${taskCommit}^`, taskCommit], {
+      cwd: stagingRepoDir, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024
+    });
+    const stagedFiles = git(stagingRepoDir, ['diff-tree', '--no-commit-id', '--name-only', '-r', taskCommit])
+      .split(/\r?\n/).filter(Boolean).filter((file) => file !== 'BOARD.md').sort();
+    const deliveredFiles = git(deliveryRepoDir, ['diff-tree', '--no-commit-id', '--name-only', '-r', candidates[0]])
+      .split(/\r?\n/).filter(Boolean).filter((file) => file !== 'BOARD.md').sort();
+    const additionalFiles = [...message.matchAll(/^Delivery-Additional-File: (.+)$/gm)].map((match) => match[1]);
+    const expectedFiles = [...new Set([...stagedFiles, ...additionalFiles])].sort();
+    const exactProof = stagedCommitTrailer === taskCommit
+      && patchHashTrailer === createHash('sha256').update(stagedPatch).digest('hex')
+      && checksPassed
+      && additionalFiles.length === new Set(additionalFiles).size
+      && JSON.stringify(deliveredFiles) === JSON.stringify(expectedFiles);
+    if (!exactProof) throw new Error(`Main has a manual delivery for ${taskId}, but its staged-commit proof does not match.`);
+    return candidates[0];
+  }
   const patch = execHidden('git', ['diff', '--binary', `${taskCommit}^`, taskCommit, '--', '.', ':(exclude)BOARD.md', ':(exclude)docs/INDEX.md'], {
     cwd: stagingRepoDir, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024
   });
@@ -502,6 +525,66 @@ export function markLocalTaskDone(repoDir, taskId, note = 'Delivered to main aft
   execHidden('git', ['add', '--', 'BOARD.md'], { cwd: repoDir, stdio: 'pipe' });
   execHidden('git', ['commit', '-m', `chore(agent): record ${taskId} delivery`, '-m', 'Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>'], { cwd: repoDir, stdio: 'pipe' });
   return git(repoDir, ['rev-parse', 'HEAD']);
+}
+
+export function recoverPendingDelivery(cfg, stateDir, runsFile = path.join(stateDir, 'runs.jsonl')) {
+  const stateFile = path.join(stateDir, 'state.json');
+  const prior = readJson(stateFile, {});
+  if (prior.deliveryPending !== true || typeof prior.task !== 'string' || typeof prior.stagedCommit !== 'string') {
+    throw new Error('There is no complete pending main delivery to recover.');
+  }
+
+  const at = new Date().toISOString();
+  let delivered;
+  try {
+    delivered = deliverStagedTaskToMain(cfg.repoDir, prior.stagedCommit, prior.task, stateDir, cfg.deliveryRepoDir);
+    if (!boardTaskIsDone(cfg.repoDir, prior.task)) markLocalTaskDone(cfg.repoDir, prior.task);
+    const priorRuns = fs.existsSync(runsFile) ? fs.readFileSync(runsFile, 'utf8').split(/\r?\n/).filter(Boolean) : [];
+    const alreadyRecorded = priorRuns.some((line) => {
+      try {
+        const run = JSON.parse(line);
+        return run.result === 'delivery-recovered' && run.stagedCommit === prior.stagedCommit && run.commit === delivered;
+      } catch { return false; }
+    });
+    if (!alreadyRecorded) {
+      fs.mkdirSync(path.dirname(runsFile), { recursive: true });
+      fs.appendFileSync(runsFile, JSON.stringify({
+        ts: at, task: prior.task, taskId: prior.task, project: cfg.projectLabel,
+        provider: 'none', model: 'none', yen: 0, commit: delivered,
+        stagedCommit: prior.stagedCommit, result: 'delivery-recovered'
+      }) + '\n');
+    }
+  } catch (error) {
+    const reason = `main delivery recovery failed: ${error instanceof Error ? error.message : String(error)}`;
+    const latest = readJson(stateFile, prior);
+    writeState(stateDir, {
+      ...latest,
+      status: 'halted',
+      task: prior.task,
+      step: 'main delivery recovery failed',
+      ...(typeof prior.reason === 'string' ? { reason: prior.reason } : {}),
+      ...(prior.failure ? { failure: prior.failure } : {}),
+      deliveryPending: true,
+      stagedCommit: prior.stagedCommit,
+      deliveryRecovery: { status: 'failed', at, reason }
+    });
+    throw error;
+  }
+
+  const latest = readJson(stateFile, prior);
+  writeState(stateDir, {
+    ...latest,
+    status: 'idle',
+    task: prior.task,
+    step: `main delivery recovered (${delivered.slice(0, 12)})`,
+    ...(typeof prior.reason === 'string' ? { reason: prior.reason } : {}),
+    ...(prior.failure ? { failure: prior.failure } : {}),
+    deliveryPending: false,
+    stagedCommit: prior.stagedCommit,
+    deliveryCommit: delivered,
+    deliveryRecovery: { status: 'succeeded', at, commit: delivered }
+  });
+  return delivered;
 }
 
 export function boardTaskIsDone(repoDir, taskId) {
@@ -621,37 +704,32 @@ export async function main(argv) {
   const runs = fs.existsSync(runsFile) ? fs.readFileSync(runsFile, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [];
   let total = runs.reduce((s, r) => s + (r.yen || 0), 0);
   let day = runs.filter((r) => (r.ts || '').startsWith(today)).reduce((s, r) => s + (r.yen || 0), 0);
-  const avg = runs.length ? total / runs.length : 100; // yen estimate per task step
+  const billableRuns = runs.filter((run) => run.result !== 'delivery-recovered');
+  const avg = billableRuns.length ? total / billableRuns.length : 100; // yen estimate per task step
   let resumeTaskId = cfg.resumeTaskId;
+
+  if (args.recoverDelivery) {
+    try {
+      const delivered = recoverPendingDelivery(cfg, stateDir, runsFile);
+      console.log(`main delivery recovered (${delivered})`);
+      return 0;
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      console.error(reason);
+      return 1;
+    }
+  }
 
   for (;;) {
     cfg = loadConfig(args.config); // re-read: caps can be raised mid-task
     if (fs.existsSync(stopFile)) { writeState(stateDir, { status: 'stopped', yen: { total, day } }); console.log('stopped'); return 0; }
-    const board = fs.readFileSync(path.join(cfg.repoDir, 'BOARD.md'), 'utf8');
-    const task = pickTask(board, cfg.taskId);
     const savedState = readJson(path.join(stateDir, 'state.json'), {});
     if (!args.dryRun && savedState.deliveryPending) {
-      if (!savedState.task || !savedState.stagedCommit) {
-        const reason = 'pending main delivery has no saved task commit';
-        writeState(stateDir, { ...savedState, status: 'halted', reason, yen: { total, day } });
-        await sendTelegramPing(cfg, `Agent delivery needs attention: ${reason}. Do not start another task until it is resolved.`);
-        return 1;
-      }
-      try {
-        const delivered = deliverStagedTaskToMain(cfg.repoDir, savedState.stagedCommit, savedState.task, stateDir, cfg.deliveryRepoDir);
-        if (!boardTaskIsDone(cfg.repoDir, savedState.task)) markLocalTaskDone(cfg.repoDir, savedState.task);
-        writeState(stateDir, { status: 'running', task: savedState.task, step: `delivered to main (${delivered.slice(0, 12)})`, yen: { total, day } });
-        await sendTelegramPing(cfg, `Agent task delivered: ${savedState.task}\nMain commit: ${delivered}\nThe task is marked done.`);
-        continue;
-      } catch (error) {
-        const reason = `main delivery retry failed: ${error instanceof Error ? error.message : String(error)}`;
-        const latestState = readJson(path.join(stateDir, 'state.json'), savedState);
-        writeState(stateDir, { ...latestState, status: 'halted', task: savedState.task, reason, deliveryPending: true, yen: { total, day } });
-        console.error(reason);
-        await sendTelegramPing(cfg, `Agent delivery failed for ${savedState.task}: ${reason}\nRespond with /agent retry ${savedState.task} or /agent stop ${savedState.task}.`);
-        return 1;
-      }
+      console.error('Pending main delivery requires the explicit --recover-delivery action from the Run tab.');
+      return 1;
     }
+    const board = fs.readFileSync(path.join(cfg.repoDir, 'BOARD.md'), 'utf8');
+    const task = pickTask(board, cfg.taskId);
     if (!task) { writeState(stateDir, { status: 'idle', reason: 'no open task', yen: { total, day } }); console.log('no open task'); return 0; }
     if (!task.id && !args.dryRun) { writeState(stateDir, { status: 'halted', reason: 'open BOARD task has no task ID', yen: { total, day } }); console.error('open BOARD task has no task ID'); return 1; }
     const prompt = buildPrompt(tpl, cfg.repoDir, task.line);

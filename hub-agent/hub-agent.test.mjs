@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -66,13 +67,14 @@ test('breaker', () => {
   assert.equal(b.record(false), true);
 });
 
-import { parseUsage, buildPrompt, parseArgs, isAllowanceFailure, readCopilotSessionErrors, runCopilotWithFallback, blockStillOpenTask, commitStagedTask, collectProcessOutput, createSessionConsole, hasInteractiveDesktop, sendTelegramPing, captureReviewBestEffort, validateStagingWorktree, writeState, recordPreflightFailure, deliverStagedTaskToMain, runRequiredTaskChecks, boardTaskIsDone, commandFailureDetails, resolvePnpmCommand } from './runner.mjs';
+import { parseUsage, buildPrompt, parseArgs, isAllowanceFailure, readCopilotSessionErrors, runCopilotWithFallback, blockStillOpenTask, commitStagedTask, collectProcessOutput, createSessionConsole, hasInteractiveDesktop, sendTelegramPing, captureReviewBestEffort, validateStagingWorktree, writeState, recordPreflightFailure, deliverStagedTaskToMain, recoverPendingDelivery, runRequiredTaskChecks, boardTaskIsDone, commandFailureDetails, resolvePnpmCommand, main } from './runner.mjs';
 test('runner helpers', () => {
   const out = '{"type":"step_finish","part":{"type":"step-finish","tokens":{"input":100,"output":50,"cache":{"read":10,"write":5}}}}\nnoise\n{"type":"text","part":{"type":"text","text":"x\\nlesson here"}}';
   const u = parseUsage(out);
   assert.deepEqual([u.input, u.output, u.cacheRead, u.cacheWrite, u.lesson], [100, 50, 10, 5, 'lesson here']);
   assert.match(buildPrompt('{{REPO}}|{{TASK}}', 'R', ' T '), /^R\|T$/);
   assert.equal(parseArgs(['--dry-run', '--config', 'c']).dryRun, true);
+  assert.deepEqual(parseArgs(['--recover-delivery', '--config', 'c']), { dryRun: false, stop: false, recoverDelivery: true, config: 'c' });
 });
 
 test('running state keeps the runner PID for watchdog liveness checks', () => {
@@ -437,6 +439,19 @@ function initDeliveryFixture(conflict = false, contextual = false, withIndex = f
   fs.writeFileSync(path.join(stage, 'pending-review.txt'), 'must not reach main\n');
   gitAt(stage, 'add', 'pending-review.txt');
   gitAt(stage, 'commit', '-m', 'historical pending review');
+  fs.mkdirSync(path.join(stage, 'scripts'), { recursive: true });
+  fs.writeFileSync(path.join(stage, 'scripts', 'board.mjs'), [
+    "import fs from 'node:fs';",
+    "const [action, taskId] = process.argv.slice(2);",
+    "if (action !== 'done' || taskId !== 'TASK-1') process.exit(1);",
+    "const board = fs.readFileSync('BOARD.md', 'utf8');",
+    "const updated = board.replace('- [ ] **TASK-1:', '- [x] **TASK-1:');",
+    "if (updated === board) throw new Error(`fixture task line was not open: ${JSON.stringify(board)}`);",
+    "fs.writeFileSync('BOARD.md', updated);",
+    ''
+  ].join('\n'));
+  gitAt(stage, 'add', 'scripts/board.mjs');
+  gitAt(stage, 'commit', '-m', 'fixture board helper');
   if (conflict || contextual) {
     fs.writeFileSync(path.join(seed, 'shared.txt'), remoteShared);
     gitAt(seed, 'add', 'shared.txt');
@@ -447,6 +462,30 @@ function initDeliveryFixture(conflict = false, contextual = false, withIndex = f
   gitAt(stage, 'add', 'shared.txt');
   gitAt(stage, 'commit', '-m', 'feat(agent): TASK-1 staged task');
   return { root, origin, stage, seed, gitAt, taskCommit: gitAt(stage, 'rev-parse', 'HEAD') };
+}
+
+function commitReviewedDelivery(f, patchHash = null, additionalFiles = []) {
+  const patch = execFileSync('git', ['diff', '--binary', `${f.taskCommit}^`, f.taskCommit], { cwd: f.stage, encoding: 'utf8' });
+  const digest = patchHash ?? createHash('sha256').update(patch).digest('hex');
+  const boardPath = path.join(f.seed, 'BOARD.md');
+  fs.writeFileSync(boardPath, fs.readFileSync(boardPath, 'utf8').replace('- [ ] ', '- [x] '));
+  fs.writeFileSync(path.join(f.seed, 'shared.txt'), 'stable\ntask change\n');
+  for (const file of additionalFiles) {
+    const fullPath = path.join(f.seed, file);
+    fs.mkdirSync(path.dirname(fullPath), { recursive: true });
+    fs.writeFileSync(fullPath, 'verified test evidence\n');
+  }
+  f.gitAt(f.seed, 'add', 'BOARD.md', 'shared.txt');
+  if (additionalFiles.length) f.gitAt(f.seed, 'add', ...additionalFiles);
+  f.gitAt(f.seed, 'commit', '-m', 'feat(agent): TASK-1 staged task', '-m',
+    [
+      `Staged-Commit: ${f.taskCommit}`,
+      `Staged-Patch-SHA256: ${digest}`,
+      'Delivery-Checks: passed',
+      ...additionalFiles.map((file) => `Delivery-Additional-File: ${file}`)
+    ].join('\n'));
+  f.gitAt(f.seed, 'push', 'origin', 'main');
+  return f.gitAt(f.seed, 'rev-parse', 'HEAD');
 }
 
 test('delivery pushes one task-only commit to main, excluding older staging reviews', () => {
@@ -599,6 +638,121 @@ test('delivery retry recognizes a verified task commit when saved delivery state
   } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
 });
 
+test('explicit recovery recognizes a manually reviewed task commit with exact proof and declared test file', () => {
+  const f = initDeliveryFixture();
+  try {
+    const stateDir = path.join(f.root, 'state');
+    fs.mkdirSync(stateDir);
+    const manualCommit = commitReviewedDelivery(f, null, ['apps/example.test.ts']);
+    writeState(stateDir, {
+      status: 'halted', task: 'TASK-1', reason: 'main delivery conflict',
+      deliveryPending: true, stagedCommit: f.taskCommit
+    });
+
+    const delivered = recoverPendingDelivery({
+      repoDir: f.stage, deliveryRepoDir: f.seed, projectLabel: 'Acme Mart'
+    }, stateDir);
+    const state = JSON.parse(fs.readFileSync(path.join(stateDir, 'state.json'), 'utf8'));
+
+    assert.equal(delivered, manualCommit);
+    assert.equal(state.status, 'idle');
+    assert.equal(state.deliveryPending, false);
+    assert.equal(state.deliveryRecovery.status, 'succeeded');
+    assert.equal(f.gitAt(f.origin, '--git-dir', f.origin, 'rev-parse', 'main'), manualCommit);
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test('explicit recovery rejects a manual delivery with a mismatched staged patch proof', () => {
+  const f = initDeliveryFixture();
+  try {
+    const stateDir = path.join(f.root, 'state');
+    fs.mkdirSync(stateDir);
+    commitReviewedDelivery(f, '0'.repeat(64));
+    writeState(stateDir, {
+      status: 'halted', task: 'TASK-1', reason: 'main delivery conflict',
+      deliveryPending: true, stagedCommit: f.taskCommit
+    });
+
+    assert.throws(() => recoverPendingDelivery({
+      repoDir: f.stage, deliveryRepoDir: f.seed
+    }, stateDir), /staged-commit proof does not match/i);
+    const state = JSON.parse(fs.readFileSync(path.join(stateDir, 'state.json'), 'utf8'));
+    assert.equal(state.status, 'halted');
+    assert.equal(state.deliveryPending, true);
+    assert.equal(state.stagedCommit, f.taskCommit);
+    assert.equal(state.deliveryRecovery.status, 'failed');
+    assert.equal(f.gitAt(f.stage, 'rev-parse', 'HEAD'), f.taskCommit);
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test('explicit delivery recovery records success and preserves the original failure', () => {
+  const f = initDeliveryFixture();
+  try {
+    const stateDir = path.join(f.root, 'state');
+    fs.mkdirSync(stateDir);
+    const failure = { stage: 'delivery', stderr: 'fixture push failure' };
+    writeState(stateDir, {
+      status: 'halted', task: 'TASK-1', reason: 'main delivery failed: fixture push failure',
+      failure, deliveryPending: true, stagedCommit: f.taskCommit
+    });
+    const failedRun = { task: 'TASK-1', stagedCommit: f.taskCommit, result: 'delivery-failed', error: 'fixture push failure' };
+    fs.writeFileSync(path.join(stateDir, 'runs.jsonl'), JSON.stringify(failedRun) + '\n');
+
+    const delivered = recoverPendingDelivery({
+      repoDir: f.stage, deliveryRepoDir: f.seed, projectLabel: 'Acme Mart', provider: 'copilot-cli', model: 'auto'
+    }, stateDir);
+    const state = JSON.parse(fs.readFileSync(path.join(stateDir, 'state.json'), 'utf8'));
+    const runs = fs.readFileSync(path.join(stateDir, 'runs.jsonl'), 'utf8').trim().split(/\r?\n/).map((line) => JSON.parse(line));
+
+    assert.equal(f.gitAt(f.origin, '--git-dir', f.origin, 'show', `${delivered}:shared.txt`), 'stable\ntask change');
+    assert.equal(state.status, 'idle');
+    assert.equal(state.deliveryPending, false);
+    assert.equal(state.stagedCommit, f.taskCommit);
+    assert.deepEqual(state.failure, failure);
+    assert.equal(state.reason, 'main delivery failed: fixture push failure');
+    assert.deepEqual(state.deliveryRecovery, { status: 'succeeded', at: state.deliveryRecovery.at, commit: delivered });
+    assert.deepEqual(runs[0], failedRun);
+    assert.equal(runs[1].result, 'delivery-recovered');
+    assert.equal(runs[1].stagedCommit, f.taskCommit);
+    assert.equal(runs[1].commit, delivered);
+    assert.equal(boardTaskIsDone(f.stage, 'TASK-1'), true);
+    assert.equal(f.gitAt(f.stage, 'status', '--porcelain'), '');
+    assert.equal(f.gitAt(f.stage, 'cat-file', '-e', `${f.taskCommit}^{commit}`), '');
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test('explicit recovery conflict stays halted with the staged task commit intact', () => {
+  const f = initDeliveryFixture(true);
+  try {
+    const stateDir = path.join(f.root, 'state');
+    fs.mkdirSync(stateDir);
+    const failure = { stage: 'delivery', stderr: 'original delivery failure' };
+    writeState(stateDir, {
+      status: 'halted', task: 'TASK-1', reason: 'main delivery failed: original delivery failure',
+      failure, deliveryPending: true, stagedCommit: f.taskCommit
+    });
+    const failedRun = { task: 'TASK-1', stagedCommit: f.taskCommit, result: 'delivery-failed', error: 'original delivery failure' };
+    fs.writeFileSync(path.join(stateDir, 'runs.jsonl'), JSON.stringify(failedRun) + '\n');
+
+    assert.throws(() => recoverPendingDelivery({
+      repoDir: f.stage, deliveryRepoDir: f.seed
+    }, stateDir), /patch|conflict|apply/i);
+    const state = JSON.parse(fs.readFileSync(path.join(stateDir, 'state.json'), 'utf8'));
+
+    assert.equal(state.status, 'halted');
+    assert.equal(state.deliveryPending, true);
+    assert.equal(state.stagedCommit, f.taskCommit);
+    assert.deepEqual(state.failure, failure);
+    assert.equal(state.reason, 'main delivery failed: original delivery failure');
+    assert.match(state.deliveryRecovery.reason, /recovery failed/i);
+    assert.equal(state.deliveryRecovery.status, 'failed');
+    assert.equal(fs.readFileSync(path.join(stateDir, 'runs.jsonl'), 'utf8').trim(), JSON.stringify(failedRun));
+    assert.equal(f.gitAt(f.stage, 'rev-parse', 'HEAD'), f.taskCommit);
+    assert.equal(f.gitAt(f.stage, 'status', '--porcelain'), '');
+    assert.equal(f.gitAt(f.origin, '--git-dir', f.origin, 'show', 'main:shared.txt'), 'stable\nremote');
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+});
+
 test('delivery conflict fails without changing or discarding the staged task commit', () => {
   const f = initDeliveryFixture(true);
   try {
@@ -606,6 +760,33 @@ test('delivery conflict fails without changing or discarding the staged task com
     assert.equal(f.gitAt(f.stage, 'rev-parse', 'HEAD'), f.taskCommit);
     assert.equal(f.gitAt(f.stage, 'status', '--porcelain'), '');
     assert.equal(f.gitAt(f.origin, '--git-dir', f.origin, 'show', 'main:shared.txt'), 'stable\nremote');
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test('normal runner startup leaves pending delivery halted for explicit recovery', async () => {
+  const f = initDeliveryFixture();
+  try {
+    const configPath = path.join(f.root, 'config.json');
+    const stateDir = path.join(f.root, 'state');
+    fs.mkdirSync(stateDir);
+    fs.writeFileSync(configPath, JSON.stringify({
+      repoDir: f.stage, deliveryRepoDir: f.seed, provider: 'copilot-cli', model: 'auto',
+      projectLabel: 'Acme Mart', stateDir: './state', maxFails: 3
+    }));
+    const failure = { stage: 'delivery', stderr: 'fixture push failure' };
+    writeState(stateDir, {
+      status: 'halted', task: 'TASK-1', reason: 'main delivery failed: fixture push failure',
+      failure, deliveryPending: true, stagedCommit: f.taskCommit
+    });
+    const mainBefore = f.gitAt(f.origin, '--git-dir', f.origin, 'rev-parse', 'main');
+
+    assert.equal(await main(['--config', configPath]), 1);
+    assert.equal(f.gitAt(f.origin, '--git-dir', f.origin, 'rev-parse', 'main'), mainBefore);
+    assert.equal(f.gitAt(f.stage, 'rev-parse', 'HEAD'), f.taskCommit);
+    const state = JSON.parse(fs.readFileSync(path.join(stateDir, 'state.json'), 'utf8'));
+    assert.equal(state.status, 'halted');
+    assert.equal(state.deliveryPending, true);
+    assert.deepEqual(state.failure, failure);
   } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
 });
 
