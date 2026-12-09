@@ -18,6 +18,13 @@ function execHidden(command, args, options = {}) {
   return execFileSync(command, args, { ...options, windowsHide: true });
 }
 
+export function resolvePnpmCommand(platform = process.platform, appData = process.env.APPDATA, home = os.homedir()) {
+  if (platform !== 'win32') return 'pnpm';
+  const roaming = appData || path.join(home, 'AppData', 'Roaming');
+  const executable = path.join(roaming, 'npm', 'node_modules', 'pnpm', 'pnpm.exe');
+  return fs.existsSync(executable) ? executable : 'pnpm';
+}
+
 export function commandFailureDetails(error) {
   const failure = error && typeof error === 'object' ? error : {};
   const text = (value) => Buffer.isBuffer(value) ? value.toString() : String(value ?? '');
@@ -411,11 +418,12 @@ export function changedTaskFiles(repoDir) {
 
 export function runRequiredTaskChecks(repoDir, files, execute = execHidden) {
   const run = (command, args) => execute(command, args, { cwd: repoDir, stdio: 'pipe', maxBuffer: 16 * 1024 * 1024, timeout: 10 * 60 * 1000 });
+  const pnpm = resolvePnpmCommand();
   run('git', ['diff', '--check']);
   const hubFiles = files.filter((file) => file.startsWith('apps/hub/'));
   const hubTests = hubFiles.filter((file) => /^apps\/hub\/src\/.*\.test\.ts$/.test(file)).map((file) => file.slice('apps/hub/'.length));
-  if (hubTests.length) run('pnpm', ['--filter', 'hub', 'exec', 'vitest', 'run', ...hubTests, '--reporter=dot']);
-  if (hubFiles.length) run('pnpm', ['--filter', 'hub', 'check']);
+  if (hubTests.length) run(pnpm, ['--filter', 'hub', 'exec', 'vitest', 'run', ...hubTests, '--reporter=dot']);
+  if (hubFiles.length) run(pnpm, ['--filter', 'hub', 'check']);
   const nodeTests = files.filter((file) => /\.test\.(?:mjs|js)$/.test(file) && !file.startsWith('apps/hub/'));
   if (nodeTests.length) run(process.execPath, ['--test', ...nodeTests]);
   return ['git diff --check', ...(hubTests.length ? [`Hub focused tests (${hubTests.length})`] : []), ...(hubFiles.length ? ['Hub type-check'] : []), ...(nodeTests.length ? [`Node tests (${nodeTests.length})`] : [])];

@@ -66,7 +66,7 @@ test('breaker', () => {
   assert.equal(b.record(false), true);
 });
 
-import { parseUsage, buildPrompt, parseArgs, isAllowanceFailure, readCopilotSessionErrors, runCopilotWithFallback, blockStillOpenTask, commitStagedTask, collectProcessOutput, sendTelegramPing, captureReviewBestEffort, validateStagingWorktree, writeState, recordPreflightFailure, deliverStagedTaskToMain, runRequiredTaskChecks, boardTaskIsDone, commandFailureDetails } from './runner.mjs';
+import { parseUsage, buildPrompt, parseArgs, isAllowanceFailure, readCopilotSessionErrors, runCopilotWithFallback, blockStillOpenTask, commitStagedTask, collectProcessOutput, sendTelegramPing, captureReviewBestEffort, validateStagingWorktree, writeState, recordPreflightFailure, deliverStagedTaskToMain, runRequiredTaskChecks, boardTaskIsDone, commandFailureDetails, resolvePnpmCommand } from './runner.mjs';
 test('runner helpers', () => {
   const out = '{"type":"step_finish","part":{"type":"step-finish","tokens":{"input":100,"output":50,"cache":{"read":10,"write":5}}}}\nnoise\n{"type":"text","part":{"type":"text","text":"x\\nlesson here"}}';
   const u = parseUsage(out);
@@ -253,6 +253,18 @@ test('command failures keep the real exit status and diagnostic output', () => {
   });
 });
 
+test('Windows runner resolves the executable pnpm shim instead of the non-executable cmd wrapper', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-agent-pnpm-'));
+  try {
+    const pnpmExe = path.join(root, 'npm', 'node_modules', 'pnpm', 'pnpm.exe');
+    fs.mkdirSync(path.dirname(pnpmExe), { recursive: true });
+    fs.writeFileSync(pnpmExe, '');
+    assert.equal(resolvePnpmCommand('win32', root, root), pnpmExe);
+    assert.equal(resolvePnpmCommand('win32', path.join(root, 'missing'), root), 'pnpm');
+    assert.equal(resolvePnpmCommand('linux', root, root), 'pnpm');
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
 test('staging commit records a completed task once on staging only', () => {
   const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-agent-commit-'));
   const git = (...args) => execFileSync('git', args, { cwd: repo, encoding: 'utf8' }).trim();
@@ -319,7 +331,8 @@ test('required checks run the changed Hub tests and type-check before delivery',
     calls.push([command, args]);
     return Buffer.from('');
   });
-  assert.deepEqual(calls.map(([command]) => command), ['git', 'pnpm', 'pnpm']);
+  const pnpm = resolvePnpmCommand();
+  assert.deepEqual(calls.map(([command]) => command), ['git', pnpm, pnpm]);
   assert.deepEqual(calls[1][1], ['--filter', 'hub', 'exec', 'vitest', 'run', 'src/lib/example.test.ts', '--reporter=dot']);
   assert.deepEqual(calls[2][1], ['--filter', 'hub', 'check']);
   assert.equal(check.length, 3);
@@ -329,7 +342,7 @@ test('a failed required test stops the check sequence before type-check or deliv
   const calls = [];
   assert.throws(() => runRequiredTaskChecks('C:\\repo', ['apps/hub/src/lib/example.test.ts', 'apps/hub/src/lib/example.ts'], (command, args) => {
     calls.push([command, args]);
-    if (command === 'pnpm') throw new Error('test command failed');
+    if (command === resolvePnpmCommand()) throw new Error('test command failed');
     return Buffer.from('');
   }), /test command failed/);
   assert.equal(calls.length, 2);
