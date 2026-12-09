@@ -11,6 +11,7 @@ import { isPeak } from './schedule.mjs';
 import { decide } from './caps.mjs';
 import { pickTask } from './pick-task.mjs';
 import { makeBreaker } from './breaker.mjs';
+import { harvestTaskContext, formatHarvestMap, runLocalScout } from './scout.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 
@@ -50,8 +51,19 @@ export function parseArgs(argv) {
 
 export function loadConfig(p) { return JSON.parse(fs.readFileSync(p, 'utf8')); }
 
-export function buildPrompt(tpl, repo, taskLine) {
-  return tpl.replace('{{REPO}}', repo).replace('{{TASK}}', taskLine.trim());
+export function buildPrompt(tpl, repo, taskLine, scoutBrief = '') {
+  const taskBlock = scoutBrief ? `${taskLine.trim()}\n\n${scoutBrief.trim()}` : taskLine.trim();
+  return tpl.replace('{{REPO}}', repo).replace('{{TASK}}', taskBlock);
+}
+
+export function selectOpenCodeModel(cfg, taskLine = '') {
+  const baseModel = cfg?.model || 'deepseek/deepseek-flash-thinking';
+  if (cfg?.provider !== 'deepseek') return baseModel;
+  const line = String(taskLine || '');
+  const proModel = cfg?.proModel || 'deepseek/pro-low';
+  if (/\[model:(?:pro|opus)\]/i.test(line)) return proModel;
+  if (/\[effort:high\]/i.test(line) && !/\[model:(?:flash|haiku|sonnet)\]/i.test(line)) return proModel;
+  return baseModel;
 }
 
 // Sum token usage from `opencode run --format json` output (one JSON event per line).
@@ -1111,9 +1123,26 @@ export async function main(argv) {
         return 1;
       }
     }
-    const prompt = buildPrompt(tpl, cfg.repoDir, task.line);
     const isCli = cfg.provider === 'copilot-cli';
-    const model = isCli ? copilotModel(cfg, task.id) : cfg.model;
+    let model = isCli ? copilotModel(cfg, task.id) : selectOpenCodeModel(cfg, task.line);
+    let scoutBrief = '';
+    if (cfg.localScout !== false) {
+      if (args.dryRun) {
+        scoutBrief = formatHarvestMap(harvestTaskContext(cfg.repoDir, task.line));
+      } else {
+        writeState(stateDir, { status: 'running', task: task.id, step: 'local scout (prepping brief)', provider: cfg.provider, model, yen: { total, day, task: 0 } });
+        const scout = await runLocalScout({
+          repoDir: cfg.repoDir,
+          taskLine: task.line,
+          localUrl: cfg.localScoutUrl || 'http://127.0.0.1:1234/v1',
+          model: cfg.scoutModel || 'qwen/qwen3.5-9b',
+          thinking: cfg.scoutThinking !== false
+        });
+        scoutBrief = scout.brief;
+        if (scout.files) console.log(`[scout] ${scout.files} files mapped (${scout.usedLocalAi ? `local AI ${scout.model}` : 'deterministic map'})`);
+      }
+    }
+    const prompt = buildPrompt(tpl, cfg.repoDir, task.line, scoutBrief);
     const estNext = cfg.provider === 'copilot' || isCli ? 0 : avg;
     const d = decide({ spent: { task: 0, day, total }, caps: cfg.caps, estNext, offPeakOnly: cfg.offPeakOnly, peak: isPeak(new Date()) });
 
@@ -1147,6 +1176,40 @@ export async function main(argv) {
     let copilotAttempts = [];
     let initialLogin = null;
     let governor = null;
+    const runOpenCodeAttempt = async (attemptModel, attemptPrompt) => {
+      let opencodeSessionId = '';
+      const liveLogPath = path.join(stateDir, 'opencode-live.jsonl');
+      writeState(stateDir, {
+        status: 'running', task: task.id, step: 'starting opencode',
+        provider: cfg.provider, model: attemptModel, yen: { total, day, task: 0 }
+      });
+      const attemptGovernor = createSessionGovernor({
+        provider: cfg.provider,
+        model: attemptModel,
+        caps: cfg.caps,
+        yenPerUsd: cfg.yenPerUsd || 150,
+        maxTurns: cfg.maxTurns ?? 24,
+        maxRepeatErrors: cfg.maxRepeatErrors ?? 3,
+        maxSessionMs: (cfg.maxSessionMinutes ?? 20) * 60_000,
+        maxIdleMs: (cfg.maxIdleMinutes ?? 5) * 60_000,
+        offPeak: !isPeak(new Date()),
+        price: cfg.price,
+        onStep: (gs) => writeState(stateDir, {
+          status: 'running', task: task.id, step: `step ${gs.steps}/${cfg.maxTurns ?? 24}`,
+          provider: cfg.provider, model: attemptModel, ...(opencodeSessionId ? { opencodeSessionId } : {}),
+          yen: { total: total + gs.yen, day: day + gs.yen, task: Math.round(gs.yen * 100) / 100 }
+        })
+      });
+      const out = await runOpenCode(cfg, attemptModel, attemptPrompt, writeSessionOutput, attemptGovernor, liveLogPath, (sid) => {
+        opencodeSessionId = sid;
+        writeState(stateDir, {
+          status: 'running', task: task.id, step: `step ${attemptGovernor.state.steps}/${cfg.maxTurns ?? 24}`,
+          provider: cfg.provider, model: attemptModel, opencodeSessionId: sid,
+          yen: { total: total + attemptGovernor.state.yen, day: day + attemptGovernor.state.yen, task: Math.round(attemptGovernor.state.yen * 100) / 100 }
+        });
+      });
+      return { res: out, gov: attemptGovernor };
+    };
     if (isCli) {
       initialLogin = await activeCopilotLogin(cfg);
       cfg.usageDir = stateDir;
@@ -1163,45 +1226,17 @@ export async function main(argv) {
       if (attempt.switchError) console.error(`Copilot account switch was not completed: ${attempt.switchError}`);
       recordCopilotUsage(stateDir, copilotAttempts, initialLogin, accountSwitch);
     } else {
-      let opencodeSessionId = '';
-      const liveLogPath = path.join(stateDir, 'opencode-live.jsonl');
-      writeState(stateDir, {
-        status: 'running', task: task.id, step: 'starting opencode',
-        provider: cfg.provider, model, yen: { total, day, task: 0 }
-      });
-      governor = createSessionGovernor({
-        provider: cfg.provider,
-        model,
-        caps: cfg.caps,
-        yenPerUsd: cfg.yenPerUsd || 150,
-        maxTurns: cfg.maxTurns ?? 24,
-        maxRepeatErrors: cfg.maxRepeatErrors ?? 3,
-        maxSessionMs: (cfg.maxSessionMinutes ?? 20) * 60_000,
-        maxIdleMs: (cfg.maxIdleMinutes ?? 5) * 60_000,
-        offPeak: !isPeak(new Date()),
-        price: cfg.price,
-        onStep: (gs) => writeState(stateDir, {
-          status: 'running', task: task.id, step: `step ${gs.steps}/${cfg.maxTurns ?? 24}`,
-          provider: cfg.provider, model, ...(opencodeSessionId ? { opencodeSessionId } : {}),
-          yen: { total: total + gs.yen, day: day + gs.yen, task: Math.round(gs.yen * 100) / 100 }
-        })
-      });
-      r = await runOpenCode(cfg, model, prompt, writeSessionOutput, governor, liveLogPath, (sid) => {
-        opencodeSessionId = sid;
-        writeState(stateDir, {
-          status: 'running', task: task.id, step: `step ${governor.state.steps}/${cfg.maxTurns ?? 24}`,
-          provider: cfg.provider, model, opencodeSessionId: sid,
-          yen: { total: total + governor.state.yen, day: day + governor.state.yen, task: Math.round(governor.state.yen * 100) / 100 }
-        });
-      });
+      const first = await runOpenCodeAttempt(model, prompt);
+      r = first.res;
+      governor = first.gov;
     }
     const cu = isCli ? parseCopilotUsage(r.out) : null;
     const u = isCli
       ? { input: 0, inputMiss: 0, output: 0, visibleOutput: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0, steps: 0, lesson: cu?.lesson || '' }
       : parseUsage(r.out);
-    const activeModel = cu?.model || model;
+    let activeModel = cu?.model || model;
     const peakNow = isPeak(new Date());
-    const runCostUsd = isCli ? 0 : costUsd({
+    let runCostUsd = isCli ? 0 : costUsd({
       provider: cfg.provider,
       model: activeModel,
       input: u.input + u.cacheRead + u.cacheWrite,
@@ -1213,8 +1248,8 @@ export async function main(argv) {
       offPeak: !peakNow,
       price: cfg.price
     });
-    const yen = runCostUsd * (cfg.yenPerUsd || 150);
-    const taskYen = Math.round(yen * 100) / 100;
+    let yen = runCostUsd * (cfg.yenPerUsd || 150);
+    let taskYen = Math.round(yen * 100) / 100;
     const notifyTaskEnd = (result, commit = null, detail = '') => {
       const lines = [
         `Agent task ended: ${task.id || '(unknown)'}`,
@@ -1253,6 +1288,53 @@ export async function main(argv) {
       requests: cfg.provider === 'copilot' ? Math.max(1, u.steps) : undefined, durationMs: r.ms, lesson: u.lesson
     };
     const tail = (value) => String(value ?? '').slice(-4000);
+    let escalatedPro = false;
+    const shouldEscalatePro = !isCli && cfg.provider === 'deepseek' && cfg.escalateOnFail === true
+      && model.includes('flash') && (r.code !== 0 || governor?.state.aborted)
+      && governor?.state.aborted?.failureStage !== 'budget'
+      && !isTransientFailure(`${governor?.state.aborted?.reason || ''}\n${tail(r.stderr)}`);
+    if (shouldEscalatePro) {
+      const proModel = cfg.proModel || 'deepseek/pro-low';
+      const capDecision = decide({ spent: { task: taskYen, day, total }, caps: cfg.caps, estNext: 20, offPeakOnly: cfg.offPeakOnly, peak: isPeak(new Date()) });
+      if (capDecision.action === 'continue') {
+        escalatedPro = true;
+        const firstMetrics = computeRunMetrics({ tokens: tokensRecord, steps: u.steps, durationMs: r.ms, costUsdValue: runCostUsd, costYen: yen, ...baseDiff });
+        fs.appendFileSync(runsFile, JSON.stringify({ ...runRecord, metrics: firstMetrics, result: 'fail', failureStage: governor?.state.aborted?.failureStage || 'task', checkStatus: 'not-recorded', error: governor?.state.aborted?.reason || `exit ${r.code}`, attempt: 1 }) + '\n');
+        const handoffNote = `Previous Flash attempt (${u.steps} steps, $${runCostUsd.toFixed(4)}) stopped (${governor?.state.aborted?.reason || `exit ${r.code}`}). Last note: ${u.lesson || 'none'}. Pick up from the scouted files above and finish the task.`;
+        console.log(`[escalate] Retrying ${task.id} with ${proModel}`);
+        await sendTelegramPing(cfg, `Escalating ${task.id} to ${proModel} after Flash stopped (${governor?.state.aborted?.reason || `exit ${r.code}`}).`);
+        model = proModel;
+        const retry = await runOpenCodeAttempt(proModel, buildPrompt(tpl, cfg.repoDir, task.line, `${scoutBrief}\n\n${handoffNote}`.trim()));
+        r = retry.res;
+        governor = retry.gov;
+        const ru = parseUsage(r.out);
+        const retryUsd = costUsd({
+          provider: cfg.provider, model: proModel,
+          input: ru.input + ru.cacheRead + ru.cacheWrite, inputMiss: ru.inputMiss,
+          output: ru.output, reasoning: ru.reasoning, cacheRead: ru.cacheRead, cacheWrite: ru.cacheWrite,
+          offPeak: !isPeak(new Date()), price: cfg.price
+        });
+        const retryYen = retryUsd * (cfg.yenPerUsd || 150);
+        total += retryYen; day += retryYen;
+        activeModel = proModel;
+        runCostUsd = retryUsd;
+        yen = retryYen;
+        taskYen = Math.round(retryYen * 100) / 100;
+        u.input = ru.input; u.inputMiss = ru.inputMiss; u.output = ru.output; u.visibleOutput = ru.visibleOutput;
+        u.reasoning = ru.reasoning; u.cacheRead = ru.cacheRead; u.cacheWrite = ru.cacheWrite; u.steps = ru.steps; u.lesson = ru.lesson;
+        tokensRecord.in = ru.input; tokensRecord.inputMiss = ru.inputMiss; tokensRecord.cacheRead = ru.cacheRead;
+        tokensRecord.cacheWrite = ru.cacheWrite; tokensRecord.out = ru.output; tokensRecord.reasoning = ru.reasoning; tokensRecord.visibleOutput = ru.visibleOutput;
+        runRecord.model = proModel;
+        runRecord.thinking = inferThinkingMode(cfg.provider, proModel, cfg);
+        runRecord.tokens = { ...tokensRecord };
+        runRecord.costUsd = Math.round(retryUsd * 1e6) / 1e6;
+        runRecord.yen = Math.round(retryYen * 100) / 100;
+        runRecord.steps = ru.steps;
+        runRecord.durationMs = r.ms;
+        runRecord.lesson = ru.lesson;
+        runRecord.attempt = 2;
+      }
+    }
     if (r.code !== 0 || governor?.state.aborted) {
       const aborted = governor?.state.aborted;
       const failureStage = aborted?.failureStage || 'task';

@@ -102,7 +102,8 @@ test('breaker', () => {
   assert.equal(b.record(false), true);
 });
 
-import { parseUsage, inferThinkingMode, computeRunMetrics, isTransientFailure, createSessionGovernor, preflightProviderCheck, buildOpenCodeEnv, killProcessTree, buildPrompt, parseArgs, isAllowanceFailure, readCopilotSessionErrors, runCopilotWithFallback, blockStillOpenTask, commitStagedTask, collectProcessOutput, createSessionConsole, hasInteractiveDesktop, sendTelegramPing, captureReviewBestEffort, validateStagingWorktree, writeState, recordPreflightFailure, deliverStagedTaskToMain, recoverPendingDelivery, runRequiredTaskChecks, boardTaskIsDone, commandFailureDetails, resolvePnpmCommand, mergeBoardQueues, syncBoardQueueFromMain, main } from './runner.mjs';
+import { parseUsage, inferThinkingMode, computeRunMetrics, isTransientFailure, createSessionGovernor, preflightProviderCheck, buildOpenCodeEnv, killProcessTree, selectOpenCodeModel, buildPrompt, parseArgs, isAllowanceFailure, readCopilotSessionErrors, runCopilotWithFallback, blockStillOpenTask, commitStagedTask, collectProcessOutput, createSessionConsole, hasInteractiveDesktop, sendTelegramPing, captureReviewBestEffort, validateStagingWorktree, writeState, recordPreflightFailure, deliverStagedTaskToMain, recoverPendingDelivery, runRequiredTaskChecks, boardTaskIsDone, commandFailureDetails, resolvePnpmCommand, mergeBoardQueues, syncBoardQueueFromMain, main } from './runner.mjs';
+import { harvestTaskContext, runLocalScout } from './scout.mjs';
 test('runner helpers', () => {
   const out = '{"type":"step_finish","part":{"type":"step-finish","tokens":{"input":100,"output":50,"reasoning":25,"cache":{"read":900,"write":0}}}}\nnoise\n{"type":"text","part":{"type":"text","text":"x\\nlesson here"}}';
   const u = parseUsage(out);
@@ -1081,4 +1082,41 @@ test('mergeBoardQueues tolerates duplicate completed [x] tasks while rejecting o
   const staging = '- [x] **OLD-1:** Done A\n';
   assert.match(mergeBoardQueues(main, staging), /\*\*NEW-1:\*\*/);
   assert.throws(() => mergeBoardQueues('- [ ] **DUP-1:** A\n- [ ] **DUP-1:** B\n', staging), /duplicate task DUP-1/);
+});
+
+test('selectOpenCodeModel routes [model:pro] / [effort:high] to proModel and keeps Flash for normal tasks', () => {
+  const cfg = { provider: 'deepseek', model: 'deepseek/deepseek-flash-thinking', proModel: 'deepseek/pro-low' };
+  assert.equal(selectOpenCodeModel(cfg, '- [ ] **T-1 [effort:low]:** Small tweak'), 'deepseek/deepseek-flash-thinking');
+  assert.equal(selectOpenCodeModel(cfg, '- [ ] **T-2 [model:pro]:** Deep refactor'), 'deepseek/pro-low');
+  assert.equal(selectOpenCodeModel(cfg, '- [ ] **T-3 [effort:high]:** Tricky bug'), 'deepseek/pro-low');
+  assert.equal(selectOpenCodeModel(cfg, '- [ ] **T-4 [model:haiku] [effort:high]:** Scoped'), 'deepseek/deepseek-flash-thinking');
+});
+
+test('harvestTaskContext and runLocalScout build a grounded file/export brief with local thinking', async () => {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-scout-'));
+  try {
+    fs.mkdirSync(path.join(repo, 'apps', 'hub', 'src', 'lib', 'server', 'ai-sessions'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'apps', 'hub', 'src', 'lib', 'server', 'ai-reports.ts'), 'export function saveReport() {}\n');
+    fs.writeFileSync(path.join(repo, 'apps', 'hub', 'src', 'lib', 'server', 'ai-sessions', 'types.ts'), 'export type AiSession = { id: string };\n');
+    const harvest = harvestTaskContext(repo, '- [ ] **AI-SESSIONS-HUB-8:** optional session summary saved as AI report');
+    assert.ok(harvest.files.some((f) => f.path.endsWith('ai-reports.ts')));
+    assert.ok(harvest.files.some((f) => f.path.endsWith('ai-sessions/types.ts')));
+
+    let sentBody = null;
+    const res = await runLocalScout({
+      repoDir: repo,
+      taskLine: '- [ ] **AI-SESSIONS-HUB-8:** optional session summary saved as AI report',
+      thinking: true,
+      request: async (_url, opts) => {
+        sentBody = JSON.parse(opts.body);
+        return { ok: true, json: async () => ({ choices: [{ message: { content: '- Read ai-reports.ts L1 (saveReport).' } }] }) };
+      }
+    });
+    assert.equal(res.usedLocalAi, true);
+    assert.equal(sentBody.chat_template_kwargs.enable_thinking, true);
+    assert.match(res.brief, /ai-reports\.ts/);
+    assert.match(res.brief, /Local AI scout/);
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
 });
