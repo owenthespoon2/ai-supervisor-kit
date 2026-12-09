@@ -348,7 +348,7 @@ test('a failed required test stops the check sequence before type-check or deliv
   assert.equal(calls.length, 2);
 });
 
-function initDeliveryFixture(conflict = false, contextual = false) {
+function initDeliveryFixture(conflict = false, contextual = false, withIndex = false) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-agent-delivery-'));
   const origin = path.join(root, 'origin.git');
   const seed = path.join(root, 'seed');
@@ -363,6 +363,10 @@ function initDeliveryFixture(conflict = false, contextual = false) {
   configUser(seed);
   gitAt(seed, 'remote', 'add', 'origin', origin);
   fs.writeFileSync(path.join(seed, 'BOARD.md'), '- [ ] **TASK-1:** Update fixture\n');
+  if (withIndex) {
+    fs.mkdirSync(path.join(seed, 'docs'), { recursive: true });
+    fs.writeFileSync(path.join(seed, 'docs', 'INDEX.md'), '# Documentation\n\n- first entry\n- middle entry\n- last entry\n');
+  }
   const sharedBase = contextual ? '## Usage\n\n6. Existing rule.\n\n## Reading\n' : 'stable\nbase\n';
   const taskShared = contextual
     ? '## Usage\n\n6. Existing rule.\n7. Task rule.\n\n## Reading\n'
@@ -429,6 +433,40 @@ test('delivery three-way merges a task change beside a new main section', () => 
     assert.match(mainText, /7\. Task rule\./);
     assert.match(mainText, /## Agent run records/);
     assert.match(mainText, /## Reading/);
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test('delivery imports staging-only base blobs and preserves concurrent main index edits', () => {
+  const f = initDeliveryFixture(false, false, true);
+  try {
+    const indexPath = path.join(f.stage, 'docs', 'INDEX.md');
+    let index = fs.readFileSync(indexPath, 'utf8').replace('- first entry', '- staging-only entry');
+    fs.writeFileSync(indexPath, index);
+    f.gitAt(f.stage, 'add', 'docs/INDEX.md');
+    f.gitAt(f.stage, 'commit', '-m', 'staging-only index base');
+
+    const mainIndexPath = path.join(f.seed, 'docs', 'INDEX.md');
+    index = fs.readFileSync(mainIndexPath, 'utf8').replace('- middle entry', '- main middle entry');
+    fs.writeFileSync(mainIndexPath, index);
+    f.gitAt(f.seed, 'add', 'docs/INDEX.md');
+    f.gitAt(f.seed, 'commit', '-m', 'concurrent main index update');
+    f.gitAt(f.seed, 'push', 'origin', 'main');
+
+    index = fs.readFileSync(indexPath, 'utf8').replace(/- last entry\r?\n/, '- last entry\n- task last entry\n');
+    fs.writeFileSync(indexPath, index);
+    f.gitAt(f.stage, 'add', 'docs/INDEX.md');
+    f.gitAt(f.stage, 'commit', '-m', 'feat(agent): TASK-1 staged task');
+    const taskCommit = f.gitAt(f.stage, 'rev-parse', 'HEAD');
+
+    deliverStagedTaskToMain(f.stage, taskCommit, 'TASK-1', null, f.seed);
+    const mainIndex = f.gitAt(f.origin, '--git-dir', f.origin, 'show', 'main:docs/INDEX.md');
+    assert.match(mainIndex, /- main middle entry/);
+    assert.match(mainIndex, /- task last entry/);
+    assert.doesNotMatch(mainIndex, /staging-only entry/);
+    assert.equal(f.gitAt(f.seed, 'branch', '--list'), '* main');
+    assert.equal(f.gitAt(f.origin, '--git-dir', f.origin, 'branch', '--list'), '* main');
+    assert.equal(f.gitAt(f.stage, 'rev-parse', 'HEAD'), taskCommit);
+    assert.equal(f.gitAt(f.stage, 'status', '--porcelain'), '');
   } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
 });
 

@@ -367,6 +367,7 @@ export function deliverStagedTaskToMain(repoDir, taskCommit, taskId, stateDir, d
   const alreadyDelivered = findDeliveredTaskCommit(repoDir, deliveryRepoDir, base, taskCommit, taskId);
   if (alreadyDelivered) return alreadyDelivered;
   if (git(repoDir, ['rev-parse', 'HEAD']) !== taskCommit) throw new Error('The task commit is no longer the staging HEAD.');
+  git(deliveryRepoDir, ['fetch', '--no-tags', repoDir, taskCommit]);
 
   const indexFile = path.join(os.tmpdir(), `hub-agent-index-${randomUUID()}`);
   const env = { ...process.env, GIT_INDEX_FILE: indexFile };
