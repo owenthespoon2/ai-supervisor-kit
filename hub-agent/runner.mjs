@@ -1130,16 +1130,34 @@ export async function main(argv) {
       if (args.dryRun) {
         scoutBrief = formatHarvestMap(harvestTaskContext(cfg.repoDir, task.line));
       } else {
-        writeState(stateDir, { status: 'running', task: task.id, step: 'local scout (prepping brief)', provider: cfg.provider, model, yen: { total, day, task: 0 } });
-        const scout = await runLocalScout({
-          repoDir: cfg.repoDir,
-          taskLine: task.line,
-          localUrl: cfg.localScoutUrl || 'http://127.0.0.1:1234/v1',
-          model: cfg.scoutModel || 'qwen/qwen3.5-9b',
-          thinking: cfg.scoutThinking !== false
-        });
-        scoutBrief = scout.brief;
-        if (scout.files) console.log(`[scout] ${scout.files} files mapped (${scout.usedLocalAi ? `local AI ${scout.model}` : 'deterministic map'})`);
+        let preppedBrief = '';
+        if (task.id) {
+          try {
+            const prepUrl = cfg.taskPrepApiUrl || 'http://127.0.0.1:5173/api/ai/task-prep';
+            const prepRes = await fetch(`${prepUrl}?taskId=${encodeURIComponent(task.id)}`, { signal: AbortSignal.timeout(2000) });
+            if (prepRes.ok) {
+              const prepData = await prepRes.json();
+              if (typeof prepData?.brief?.briefText === 'string' && prepData.brief.briefText.trim()) {
+                preppedBrief = prepData.brief.briefText.trim();
+                console.log(`[scout] Using background supervisor brief for ${task.id} (${prepData.brief.model || 'local'})`);
+              }
+            }
+          } catch { /* fallback to live scout */ }
+        }
+        if (preppedBrief) {
+          scoutBrief = preppedBrief;
+        } else {
+          writeState(stateDir, { status: 'running', task: task.id, step: 'local scout (prepping brief)', provider: cfg.provider, model, yen: { total, day, task: 0 } });
+          const scout = await runLocalScout({
+            repoDir: cfg.repoDir,
+            taskLine: task.line,
+            localUrl: cfg.localScoutUrl || 'http://127.0.0.1:1234/v1',
+            model: cfg.scoutModel || 'qwen/qwen3.5-9b',
+            thinking: cfg.scoutThinking === true
+          });
+          scoutBrief = scout.brief;
+          if (scout.files) console.log(`[scout] ${scout.files} files mapped (${scout.usedLocalAi ? `local AI ${scout.model}` : 'deterministic map'})`);
+        }
       }
     }
     const prompt = buildPrompt(tpl, cfg.repoDir, task.line, scoutBrief);
