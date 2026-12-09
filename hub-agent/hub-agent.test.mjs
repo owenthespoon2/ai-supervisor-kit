@@ -67,7 +67,7 @@ test('breaker', () => {
   assert.equal(b.record(false), true);
 });
 
-import { parseUsage, buildPrompt, parseArgs, isAllowanceFailure, readCopilotSessionErrors, runCopilotWithFallback, blockStillOpenTask, commitStagedTask, collectProcessOutput, createSessionConsole, hasInteractiveDesktop, sendTelegramPing, captureReviewBestEffort, validateStagingWorktree, writeState, recordPreflightFailure, deliverStagedTaskToMain, recoverPendingDelivery, runRequiredTaskChecks, boardTaskIsDone, commandFailureDetails, resolvePnpmCommand, main } from './runner.mjs';
+import { parseUsage, buildPrompt, parseArgs, isAllowanceFailure, readCopilotSessionErrors, runCopilotWithFallback, blockStillOpenTask, commitStagedTask, collectProcessOutput, createSessionConsole, hasInteractiveDesktop, sendTelegramPing, captureReviewBestEffort, validateStagingWorktree, writeState, recordPreflightFailure, deliverStagedTaskToMain, recoverPendingDelivery, runRequiredTaskChecks, boardTaskIsDone, commandFailureDetails, resolvePnpmCommand, mergeBoardQueues, main } from './runner.mjs';
 test('runner helpers', () => {
   const out = '{"type":"step_finish","part":{"type":"step-finish","tokens":{"input":100,"output":50,"cache":{"read":10,"write":5}}}}\nnoise\n{"type":"text","part":{"type":"text","text":"x\\nlesson here"}}';
   const u = parseUsage(out);
@@ -132,6 +132,31 @@ test('dirty staging changes resume only for the exact interrupted task', () => {
     assert.deepEqual(validateStagingWorktree(repo, 'CAMS-HUB-1', 'CAMS-HUB-1'), { dirty: true, resumed: true });
     assert.match(fs.readFileSync(path.join(repo, 'fixture.txt'), 'utf8'), /partial task work/);
   } finally { fs.rmSync(repo, { recursive: true, force: true }); }
+});
+
+test('BOARD queue merge preserves main additions and completed or blocked statuses', () => {
+  const main = [
+    '- [ ] **MAIN-ONLY:** main addition',
+    '- [x] **DONE-1:** completed on main',
+    '- [!] **BLOCKED-1:** blocked on main',
+    '- [ ] **OPEN-1:** open on both'
+  ].join('\n');
+  const staging = [
+    '- [ ] **STAGED-1:** staged-only line',
+    '- [ ] **DONE-1:** stale open copy',
+    '- [ ] **BLOCKED-1:** stale open copy',
+    '- [ ] **OPEN-1:** staged open text'
+  ].join('\n');
+  const merged = mergeBoardQueues(main, staging);
+  assert.match(merged, /- \[ \] \*\*STAGED-1:\*\* staged-only line/);
+  assert.match(merged, /- \[x\] \*\*DONE-1:\*\* completed on main/);
+  assert.match(merged, /- \[!\] \*\*BLOCKED-1:\*\* blocked on main/);
+  assert.match(merged, /- \[ \] \*\*MAIN-ONLY:\*\* main addition/);
+  assert.match(merged, /- \[ \] \*\*OPEN-1:\*\* staged open text/);
+  assert.throws(() => mergeBoardQueues(
+    '- [ ] **TASK-1:** one\n- [ ] **TASK-1:** duplicate',
+    '- [ ] **TASK-1:** staging'
+  ), /duplicate task TASK-1/);
 });
 
 test('review capture failures are reported without blocking the completed task', async () => {

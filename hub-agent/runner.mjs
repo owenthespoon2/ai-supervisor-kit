@@ -342,6 +342,77 @@ function git(repoDir, args, options = {}) {
   return execHidden('git', args, { cwd: repoDir, encoding: 'utf8', ...options }).trim();
 }
 
+function boardTaskLineStatus(line) {
+  if (/^\s*- \[x\] \*\*/i.test(line)) return 'x';
+  if (/^\s*- \[!\] \*\*/i.test(line)) return '!';
+  if (/^\s*- \[ \] \*\*/i.test(line)) return ' ';
+  return null;
+}
+
+function boardTaskId(line) {
+  if (!boardTaskLineStatus(line)) return null;
+  return line.match(/\*\*([A-Z0-9][A-Z0-9-]*)/)?.[1] ?? null;
+}
+
+export function mergeBoardQueues(mainText, stagingText) {
+  const mainLines = mainText.split(/\r?\n/);
+  const stagingLines = stagingText.split(/\r?\n/);
+  const mainById = new Map();
+  const stagingById = new Map();
+  for (const [lines, byId, label] of [[mainLines, mainById, 'main'], [stagingLines, stagingById, 'staging']]) {
+    for (const line of lines) {
+      const id = boardTaskId(line);
+      if (!id) continue;
+      if (byId.has(id)) throw new Error(`BOARD queue mismatch: ${label} has duplicate task ${id}.`);
+      byId.set(id, line);
+    }
+  }
+
+  const merged = stagingLines.map((line) => {
+    const id = boardTaskId(line);
+    if (!id) return line;
+    const mainLine = mainById.get(id);
+    if (!mainLine) return line;
+    const stagingStatus = boardTaskLineStatus(line);
+    const mainStatus = boardTaskLineStatus(mainLine);
+    if (stagingStatus === 'x') return line;
+    if (mainStatus === 'x') return mainLine;
+    if (stagingStatus === '!') return line;
+    if (mainStatus === '!') return mainLine;
+    return line;
+  });
+
+  for (const mainLine of mainLines) {
+    const id = boardTaskId(mainLine);
+    if (!id || stagingById.has(id)) continue;
+    const mainIndex = mainLines.indexOf(mainLine);
+    let insertAt = -1;
+    for (let i = mainIndex + 1; i < mainLines.length; i++) {
+      const nextId = boardTaskId(mainLines[i]);
+      if (!nextId) continue;
+      const nextIndex = merged.findIndex((line) => boardTaskId(line) === nextId);
+      if (nextIndex >= 0) { insertAt = nextIndex; break; }
+    }
+    if (insertAt >= 0) merged.splice(insertAt, 0, mainLine);
+    else merged.push(mainLine);
+  }
+  return merged.join('\n');
+}
+
+export function syncBoardQueueFromMain(repoDir) {
+  git(repoDir, ['fetch', '--no-tags', 'origin', 'refs/heads/main']);
+  const mainText = git(repoDir, ['show', 'FETCH_HEAD:BOARD.md']);
+  const boardPath = path.join(repoDir, 'BOARD.md');
+  const stagingText = fs.readFileSync(boardPath, 'utf8');
+  const merged = mergeBoardQueues(mainText, stagingText);
+  if (merged === stagingText) return false;
+  fs.writeFileSync(boardPath, merged);
+  execHidden('git', ['diff', '--check'], { cwd: repoDir, stdio: 'pipe' });
+  execHidden('git', ['add', '--', 'BOARD.md'], { cwd: repoDir, stdio: 'pipe' });
+  execHidden('git', ['commit', '-m', 'chore(agent): sync BOARD queue from main', '-m', 'Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>'], { cwd: repoDir, stdio: 'pipe' });
+  return true;
+}
+
 function markBoardTaskDone(text, taskId) {
   const escaped = taskId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const line = new RegExp(`^(\\s*- )\\[ \\]( \\*\\*${escaped}(?:\\s|\\*|:)[^\\r\\n]*)$`, 'gm');
@@ -729,9 +800,33 @@ export async function main(argv) {
       return 1;
     }
     const board = fs.readFileSync(path.join(cfg.repoDir, 'BOARD.md'), 'utf8');
-    const task = pickTask(board, cfg.taskId);
+    let task = pickTask(board, cfg.taskId);
     if (!task) { writeState(stateDir, { status: 'idle', reason: 'no open task', yen: { total, day } }); console.log('no open task'); return 0; }
     if (!task.id && !args.dryRun) { writeState(stateDir, { status: 'halted', reason: 'open BOARD task has no task ID', yen: { total, day } }); console.error('open BOARD task has no task ID'); return 1; }
+    if (!args.dryRun) {
+      try {
+        const taskResumePermit = resumeTaskId;
+        resumeTaskId = null;
+        const worktree = validateStagingWorktree(cfg.repoDir, task.id, taskResumePermit);
+        if (worktree.resumed) console.log(`Resuming ${task.id} with its preserved staging changes.`);
+        if (!worktree.resumed) {
+          syncBoardQueueFromMain(cfg.repoDir);
+          const syncedBoard = fs.readFileSync(path.join(cfg.repoDir, 'BOARD.md'), 'utf8');
+          task = pickTask(syncedBoard, cfg.taskId);
+          if (!task) {
+            writeState(stateDir, { status: 'idle', reason: 'no open runnable task after main/staging BOARD sync', yen: { total, day } });
+            console.log('no open runnable task after main/staging BOARD sync');
+            return 0;
+          }
+        }
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error);
+        recordPreflightFailure(stateDir, runsFile, task.id, cfg, reason);
+        console.error(reason);
+        await sendTelegramPing(cfg, `Agent preflight failed for ${task.id}: ${reason}\nThe staging worktree was not changed.`);
+        return 1;
+      }
+    }
     const prompt = buildPrompt(tpl, cfg.repoDir, task.line);
     const isCli = cfg.provider === 'copilot-cli';
     const model = isCli ? copilotModel(cfg, task.id) : cfg.model;
@@ -751,20 +846,6 @@ export async function main(argv) {
       await sendTelegramPing(cfg, `Agent paused before task ${task.id || '(unknown)'}: ${d.reason}`);
       return 0;
     }
-
-    try {
-      const taskResumePermit = resumeTaskId;
-      resumeTaskId = null;
-      const worktree = validateStagingWorktree(cfg.repoDir, task.id, taskResumePermit);
-      if (worktree.resumed) console.log(`Resuming ${task.id} with its preserved staging changes.`);
-    } catch (error) {
-      const reason = error instanceof Error ? error.message : String(error);
-      recordPreflightFailure(stateDir, runsFile, task.id, cfg, reason);
-      console.error(reason);
-      await sendTelegramPing(cfg, `Agent preflight failed for ${task.id}: ${reason}\nThe staging worktree was not changed.`);
-      return 1;
-    }
-
     writeState(stateDir, { status: 'running', task: task.id, step: 'opencode session', provider: cfg.provider, model, yen: { total, day } });
     await sendTelegramPing(cfg, `Agent task started: ${task.id || '(unknown)'}\nProvider/model: ${cfg.provider} / ${model}`);
     const writeSessionOutput = createSessionConsole({ stateDir, taskId: task.id, provider: cfg.provider });
