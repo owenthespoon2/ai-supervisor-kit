@@ -124,10 +124,98 @@ export function parseCopilotUsage(out) {
   return r;
 }
 
+export function resolveAgyCommand(platform = process.platform, localAppData = process.env.LOCALAPPDATA, home = os.homedir()) {
+  if (platform === 'win32') {
+    const candidate = path.join(localAppData || path.join(home, 'AppData', 'Local'), 'agy', 'bin', 'agy.exe');
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  return 'agy';
+}
+
+export function parseAgyUsageQuota(rawJson, model = '') {
+  const data = typeof rawJson === 'string' ? JSON.parse(rawJson) : rawJson;
+  const groups = Array.isArray(data?.command?.data?.groups) ? data.command.data.groups : [];
+  const wants3p = /^(claude|gpt)/i.test(String(model || '').trim());
+  const group = groups.find((g) => (wants3p ? /claude|gpt/i : /gemini/i).test(String(g?.name || ''))) || groups[0];
+  const buckets = Array.isArray(group?.buckets) ? group.buckets : [];
+  const b5 = buckets.find((b) => b?.window === '5h');
+  const bw = buckets.find((b) => b?.window === 'weekly');
+  const toPct = (b) => {
+    const f = Number(b?.remaining_fraction);
+    return Number.isFinite(f) ? Math.round(f * 1000) / 10 : 100;
+  };
+  return {
+    group: group?.name || (wants3p ? 'Claude and GPT models' : 'Gemini Models'),
+    fiveHourPct: toPct(b5),
+    weeklyPct: toPct(bw),
+    fiveHourReset: b5?.reset_time || null,
+    weeklyReset: bw?.reset_time || null
+  };
+}
+
+export function parseAgyUsage(out) {
+  let sessionId = '';
+  let model = '';
+  let status = '';
+  let stepCount = 0;
+  let lastText = '';
+  let finalResult = null;
+  for (const line of String(out || '').split(/\r?\n/)) {
+    if (!line.trim().startsWith('{')) continue;
+    let ev; try { ev = JSON.parse(line); } catch { continue; }
+    if (!sessionId && typeof ev.conversation_id === 'string' && ev.conversation_id) sessionId = ev.conversation_id;
+    if (ev.event === 'init') {
+      if (typeof ev.init?.model === 'string' && ev.init.model) model = ev.init.model;
+    } else if (ev.event === 'step_update' && ev.step_update) {
+      const su = ev.step_update;
+      if (su.state === 'DONE' && (su.step_type === 'agent_response' || su.step_type === 'tool_call')) stepCount++;
+      if (typeof su.text_delta === 'string' && su.text_delta.trim()) lastText += su.text_delta;
+    } else if (ev.event === 'result' && ev.result) {
+      finalResult = ev.result;
+      status = String(ev.result.status || '');
+      if (typeof ev.result.response === 'string' && ev.result.response.trim()) lastText = ev.result.response;
+    }
+  }
+  const u = finalResult?.usage || {};
+  const input_tokens = Number(u.input_tokens) || 0;
+  const output_tokens = Number(u.output_tokens) || 0;
+  const thinking_tokens = Number(u.thinking_tokens) || 0;
+  const cache_read_tokens = Number(u.cache_read_tokens) || 0;
+  const inputMiss = input_tokens >= cache_read_tokens ? input_tokens - cache_read_tokens : input_tokens;
+  const visibleOutput = Math.max(0, output_tokens - thinking_tokens);
+  const steps = Number(finalResult?.num_turns) || stepCount || 1;
+  const lesson = lastText.trim().split(/\r?\n/).filter(Boolean).pop() || '';
+  return {
+    input: inputMiss,
+    inputMiss,
+    output: output_tokens,
+    visibleOutput,
+    reasoning: thinking_tokens,
+    cacheRead: cache_read_tokens,
+    cacheWrite: 0,
+    steps,
+    lesson: lesson.slice(0, 240),
+    sessionId,
+    model,
+    status,
+    input_tokens,
+    output_tokens,
+    thinking_tokens,
+    cache_read_tokens
+  };
+}
+
 export function inferThinkingMode(provider, model, cfg = {}) {
   if (cfg.thinking === 'off' || cfg.thinking === false) return 'off';
   if (typeof cfg.thinking === 'string' && cfg.thinking) return cfg.thinking;
   const m = String(model || '').toLowerCase();
+  if (provider === 'agy') {
+    if (m.endsWith('-xhigh')) return 'xhigh';
+    if (m.endsWith('-high')) return 'high';
+    if (m.endsWith('-medium')) return 'medium';
+    if (m.endsWith('-low')) return 'low';
+    return 'unknown';
+  }
   if (provider === 'copilot' || provider === 'copilot-cli') return 'unknown';
   if (m.includes('pro-high') || m.includes('high')) return 'high';
   if (m.includes('pro-low') || m.includes('v4-pro')) return 'low';
@@ -265,6 +353,20 @@ export function createSessionGovernor({
         state.repeatErrors = 0;
       }
       const t = part.tokens;
+      if (ev.event === 'step_update' && ev.step_update?.state === 'DONE' && ev.step_update?.step_type === 'agent_response') {
+        state.steps++;
+        const su = ev.step_update.usage || {};
+        const inTok = Number(su.input_tokens) || 0;
+        const cr = Number(su.cache_read_tokens) || 0;
+        state.inputMiss += inTok >= cr ? inTok - cr : inTok;
+        state.cacheRead += cr;
+        state.output += Number(su.output_tokens) || 0;
+        state.reasoning += Number(su.thinking_tokens) || 0;
+        onStep?.(state);
+        if (maxTurns > 0 && state.steps >= maxTurns) {
+          return abort('loop-breaker', `Turn cap reached (${state.steps}/${maxTurns} steps).`);
+        }
+      }
       if (t && typeof t === 'object' && (part.type === 'step-finish' || part.type === 'step_finish' || ev.type === 'step_finish')) {
         state.steps++;
         state.inputMiss += Number(t.input) || 0;
@@ -314,6 +416,22 @@ export async function preflightProviderCheck(cfg, request = fetch, env = process
   if (fs.existsSync(path.join(cfg.repoDir, 'apps', 'hub', 'package.json'))) {
     const pnpm = resolvePnpmCommand();
     execute(pnpm, ['--version'], { cwd: cfg.repoDir, stdio: 'pipe', timeout: 10_000 });
+  }
+  if (cfg.provider === 'agy' && !cfg.skipQuotaCheck) {
+    const raw = execute(resolveAgyCommand(), ['usage', '--json'], { cwd: cfg.repoDir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 15_000 });
+    const quota = parseAgyUsageQuota(raw, cfg.model);
+    const minFiveHour = Number(cfg.minAgyFiveHourPct ?? 5) || 0;
+    const minWeekly = Number(cfg.minAgyWeeklyPct ?? 5) || 0;
+    const warnPct = Number(cfg.warnAgyPct ?? 15) || 0;
+    if (quota.fiveHourPct < minFiveHour || quota.weeklyPct < minWeekly) {
+      const err = new Error(`Antigravity quota low: 5h ${quota.fiveHourPct}% / weekly ${quota.weeklyPct}% (floor ${minFiveHour}%/${minWeekly}%).`);
+      err.code = 'AGY_LOW_QUOTA';
+      throw err;
+    }
+    if (quota.fiveHourPct < warnPct || quota.weeklyPct < warnPct) {
+      console.warn(`[agy] Quota warning (${quota.group}): 5h ${quota.fiveHourPct}% / weekly ${quota.weeklyPct}% remaining.`);
+    }
+    return { agyQuota: quota };
   }
   if (cfg.provider === 'deepseek' && !cfg.skipBalanceCheck) {
     const apiKey = readEnvOrRegistry('DEEPSEEK_API_KEY', env);
@@ -1009,6 +1127,40 @@ function runOpenCode(cfg, model, prompt, write, governor = null, liveLogPath = n
   } : undefined);
 }
 
+function runAgy(cfg, model, prompt, write, governor = null, liveLogPath = null, onSessionId = null) {
+  if (liveLogPath) {
+    fs.mkdirSync(path.dirname(liveLogPath), { recursive: true });
+    fs.writeFileSync(liveLogPath, '');
+  }
+  let seenSession = '';
+  const t0 = Date.now();
+  const args = ['-p', prompt, '--output-format', 'stream-json', '--mode', cfg.agyMode || 'auto', '--model', model, '--disable-slash-commands'];
+  if (cfg.dangerouslySkipPermissions === true) args.push('--dangerously-skip-permissions');
+  const p = spawn(resolveAgyCommand(), args, { cwd: cfg.repoDir, stdio: ['ignore', 'pipe', 'pipe'], shell: false, windowsHide: true });
+  return collectProcessOutput(p, t0, write, (line, child) => {
+    if (liveLogPath && line.trim()) {
+      try { fs.appendFileSync(liveLogPath, line + '\n'); } catch { /* best-effort live log */ }
+    }
+    if (!seenSession && onSessionId && line.trim().startsWith('{')) {
+      try {
+        const ev = JSON.parse(line);
+        if (typeof ev.conversation_id === 'string' && ev.conversation_id) {
+          seenSession = ev.conversation_id;
+          onSessionId(seenSession);
+        }
+      } catch { /* partial or non-json */ }
+    }
+    if (governor) {
+      const decision = governor.feedLine(line);
+      if (decision) killProcessTree(child);
+    }
+  }, governor ? {
+    onTick: (child, lastActivityAt, now) => {
+      if (governor.checkWatchdog(now, lastActivityAt)) killProcessTree(child);
+    }
+  } : undefined);
+}
+
 async function activeCopilotLogin(cfg) {
   try {
     const endpoint = cfg.accountsApiUrl || 'http://127.0.0.1:5180/api/ai/agent';
@@ -1124,7 +1276,8 @@ export async function main(argv) {
       }
     }
     const isCli = cfg.provider === 'copilot-cli';
-    let model = isCli ? copilotModel(cfg, task.id) : selectOpenCodeModel(cfg, task.line);
+    const isAgy = cfg.provider === 'agy';
+    let model = isCli ? copilotModel(cfg, task.id) : isAgy ? (cfg.model || 'gemini-4-neon-medium') : selectOpenCodeModel(cfg, task.line);
     let scoutBrief = '';
     if (cfg.localScout !== false) {
       if (args.dryRun) {
@@ -1161,14 +1314,19 @@ export async function main(argv) {
       }
     }
     const prompt = buildPrompt(tpl, cfg.repoDir, task.line, scoutBrief);
-    const estNext = cfg.provider === 'copilot' || isCli ? 0 : avg;
+    const estNext = (cfg.provider === 'copilot' || isCli || isAgy) ? 0 : avg;
     const d = decide({ spent: { task: 0, day, total }, caps: cfg.caps, estNext, offPeakOnly: cfg.offPeakOnly, peak: isPeak(new Date()) });
 
     if (args.dryRun) {
       console.log(`DRY RUN (no model called)\ntask: ${task.id} (BOARD.md line ${task.lineNo})\nprovider/model: ${cfg.provider} / ${model}`);
       console.log(`estimated cost: ~${Math.round(estNext)} yen (avg of ${runs.length} past runs, default 100); spent day ${Math.round(day)} / total ${Math.round(total)}; caps ${JSON.stringify(cfg.caps)}`);
       console.log(`peak now: ${isPeak(new Date())}; decision: ${d.action}${d.reason ? ' - ' + d.reason : ''}`);
-      console.log(`command: ${cfg.provider === 'copilot-cli' ? `copilot -p "<prompt>" --model ${model} --output-format json --no-ask-user --allow-all` : `opencode --standalone run --format json --auto -m ${model} "<prompt>"`}\n--- prompt ---\n${prompt}`);
+      const dryCmd = isCli
+        ? `copilot -p "<prompt>" --model ${model} --output-format json --no-ask-user --allow-all`
+        : isAgy
+          ? `agy -p "<prompt>" --output-format stream-json --mode ${cfg.agyMode || 'auto'} --model ${model}`
+          : `opencode --standalone run --format json --auto -m ${model} "<prompt>"`;
+      console.log(`command: ${dryCmd}\n--- prompt ---\n${prompt}`);
       return 0;
     }
     if (d.action === 'pause') {
@@ -1181,12 +1339,18 @@ export async function main(argv) {
       await preflightProviderCheck(cfg);
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
+      if (error?.code === 'AGY_LOW_QUOTA') {
+        writeState(stateDir, { status: 'paused', task: task.id, reason, yen: { total, day, task: 0 } });
+        console.log('paused:', reason);
+        await sendTelegramPing(cfg, `Agent paused before task ${task.id || '(unknown)'}: ${reason}`);
+        return 0;
+      }
       recordPreflightFailure(stateDir, runsFile, task.id, cfg, reason);
       console.error(reason);
       await sendTelegramPing(cfg, `Agent preflight failed for ${task.id}: ${reason}`);
       return 1;
     }
-    writeState(stateDir, { status: 'running', task: task.id, step: 'opencode session', provider: cfg.provider, model, yen: { total, day, task: 0 } });
+    writeState(stateDir, { status: 'running', task: task.id, step: isAgy ? 'agy session' : 'opencode session', provider: cfg.provider, model, yen: { total, day, task: 0 } });
     await sendTelegramPing(cfg, `Agent task started: ${task.id || '(unknown)'}\nProvider/model: ${cfg.provider} / ${model}`);
     const writeSessionOutput = createSessionConsole({ stateDir, taskId: task.id, provider: cfg.provider });
     let r;
@@ -1243,18 +1407,48 @@ export async function main(argv) {
       accountSwitch = attempt.switchedAccount;
       if (attempt.switchError) console.error(`Copilot account switch was not completed: ${attempt.switchError}`);
       recordCopilotUsage(stateDir, copilotAttempts, initialLogin, accountSwitch);
+    } else if (isAgy) {
+      const liveLogPath = path.join(stateDir, 'opencode-live.jsonl');
+      let agySessionId = '';
+      governor = createSessionGovernor({
+        provider: cfg.provider,
+        model,
+        caps: cfg.caps,
+        yenPerUsd: cfg.yenPerUsd || 150,
+        maxTurns: cfg.maxTurns ?? 36,
+        maxRepeatErrors: cfg.maxRepeatErrors ?? 3,
+        maxSessionMs: (cfg.maxSessionMinutes ?? 20) * 60_000,
+        maxIdleMs: (cfg.maxIdleMinutes ?? 5) * 60_000,
+        offPeak: !isPeak(new Date()),
+        price: cfg.price,
+        onStep: (gs) => writeState(stateDir, {
+          status: 'running', task: task.id, step: `step ${gs.steps}/${cfg.maxTurns ?? 36}`,
+          provider: cfg.provider, model, ...(agySessionId ? { opencodeSessionId: agySessionId } : {}),
+          yen: { total, day, task: 0 }
+        })
+      });
+      r = await runAgy(cfg, model, prompt, writeSessionOutput, governor, liveLogPath, (sid) => {
+        agySessionId = sid;
+        writeState(stateDir, {
+          status: 'running', task: task.id, step: `step ${governor.state.steps}/${cfg.maxTurns ?? 36}`,
+          provider: cfg.provider, model, opencodeSessionId: sid, yen: { total, day, task: 0 }
+        });
+      });
     } else {
       const first = await runOpenCodeAttempt(model, prompt);
       r = first.res;
       governor = first.gov;
     }
     const cu = isCli ? parseCopilotUsage(r.out) : null;
+    const au = isAgy ? parseAgyUsage(r.out) : null;
     const u = isCli
       ? { input: 0, inputMiss: 0, output: 0, visibleOutput: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0, steps: 0, lesson: cu?.lesson || '' }
-      : parseUsage(r.out);
-    let activeModel = cu?.model || model;
+      : isAgy
+        ? au
+        : parseUsage(r.out);
+    let activeModel = cu?.model || au?.model || model;
     const peakNow = isPeak(new Date());
-    let runCostUsd = isCli ? 0 : costUsd({
+    let runCostUsd = (isCli || isAgy) ? 0 : costUsd({
       provider: cfg.provider,
       model: activeModel,
       input: u.input + u.cacheRead + u.cacheWrite,
@@ -1290,7 +1484,13 @@ export async function main(argv) {
       cacheWrite: u.cacheWrite,
       out: u.output,
       reasoning: u.reasoning,
-      visibleOutput: u.visibleOutput
+      visibleOutput: u.visibleOutput,
+      ...(isAgy ? {
+        input_tokens: au?.input_tokens ?? 0,
+        output_tokens: au?.output_tokens ?? 0,
+        thinking_tokens: au?.thinking_tokens ?? 0,
+        cache_read_tokens: au?.cache_read_tokens ?? 0
+      } : {})
     };
     const baseDiff = cu ? { diffFiles: cu.filesModified?.length || 0, diffLines: (cu.linesAdded || 0) + (cu.linesRemoved || 0) } : { diffFiles: 0, diffLines: 0 };
     const runRecord = {

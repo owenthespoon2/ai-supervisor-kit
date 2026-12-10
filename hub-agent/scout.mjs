@@ -45,6 +45,9 @@ function extractFileSummary(repoDir, relPath) {
     if (/^\s*export\s+(?:async\s+)?(?:function|const|class|type|interface)\s+[A-Za-z0-9_]+/.test(line)) {
       exports.push(`L${i + 1}: ${line.trim().slice(0, 110)}`);
       if (exports.length >= 10) break;
+    } else if (relPath.endsWith('.svelte') && /^\s*(?:<script\b|<style\b)/.test(line)) {
+      exports.push(`L${i + 1}: ${line.trim().slice(0, 60)}`);
+      if (exports.length >= 10) break;
     }
   }
   return { path: relPath, lines: lines.length, exports };
@@ -53,6 +56,7 @@ function extractFileSummary(repoDir, relPath) {
 export function harvestTaskContext(repoDir, taskLine, maxFiles = 10) {
   const all = walkRepoFiles(repoDir);
   const { explicitPaths, keywords } = extractTaskKeywords(taskLine);
+  const isDesignSlice = /DESIGN-SLICE|\.svelte/i.test(String(taskLine || ''));
   const scored = [];
   for (const rel of all) {
     const low = rel.toLowerCase();
@@ -64,6 +68,7 @@ export function harvestTaskContext(repoDir, taskLine, maxFiles = 10) {
       if (low.includes(kw)) score += 6;
     }
     if (score > 0) {
+      if (isDesignSlice && low.endsWith('.svelte') && (low.startsWith('apps/hub/src/routes/') || low.startsWith('apps/hub/src/lib/components/'))) score += 5;
       if (low.startsWith('apps/hub/src/lib/server/')) score += 6;
       else if (low.startsWith('apps/hub/src/lib/') && !low.includes('/components/')) score += 5;
       else if (low.startsWith('apps/hub/src/routes/') && low.endsWith('+page.server.ts')) score += 4;
@@ -91,7 +96,7 @@ export async function runLocalScout({
   taskLine,
   localUrl = 'http://127.0.0.1:1234/v1',
   model = 'qwen/qwen3.5-9b',
-  thinking = true,
+  thinking = false,
   request = fetch,
   timeoutMs = 35_000
 }) {

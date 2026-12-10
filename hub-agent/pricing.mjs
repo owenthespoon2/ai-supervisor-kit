@@ -27,7 +27,7 @@ export function resolveModelPrices(provider = 'deepseek', model = '', customPric
   }
   const p = String(provider || '').toLowerCase();
   const m = String(model || '').toLowerCase();
-  if (p === 'copilot' || p === 'copilot-cli' || p === 'local' || p === 'lmstudio' || p === 'none') {
+  if (p === 'copilot' || p === 'copilot-cli' || p === 'agy' || p === 'local' || p === 'lmstudio' || p === 'none') {
     return MODEL_PRICES.free;
   }
   if (p === 'gemini-free' || m.includes('free')) return MODEL_PRICES.free;
@@ -53,7 +53,7 @@ export function costUsd({
   offPeak = false,
   price = null
 }) {
-  if (provider === 'copilot' || provider === 'copilot-cli' || provider === 'local' || provider === 'none') return 0;
+  if (provider === 'copilot' || provider === 'copilot-cli' || provider === 'agy' || provider === 'local' || provider === 'none') return 0;
   const p = resolveModelPrices(provider, model, price);
   const miss = inputMiss !== undefined ? Math.max(0, Number(inputMiss) || 0) : Math.max(0, (Number(input) || 0) - (Number(cacheRead) || 0));
   const billedOut = (Number(output) || 0) > 0

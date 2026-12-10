@@ -102,7 +102,7 @@ test('breaker', () => {
   assert.equal(b.record(false), true);
 });
 
-import { parseUsage, inferThinkingMode, computeRunMetrics, isTransientFailure, createSessionGovernor, preflightProviderCheck, buildOpenCodeEnv, killProcessTree, selectOpenCodeModel, buildPrompt, parseArgs, isAllowanceFailure, readCopilotSessionErrors, runCopilotWithFallback, blockStillOpenTask, commitStagedTask, collectProcessOutput, createSessionConsole, hasInteractiveDesktop, sendTelegramPing, captureReviewBestEffort, validateStagingWorktree, writeState, recordPreflightFailure, deliverStagedTaskToMain, recoverPendingDelivery, runRequiredTaskChecks, boardTaskIsDone, commandFailureDetails, resolvePnpmCommand, mergeBoardQueues, syncBoardQueueFromMain, main } from './runner.mjs';
+import { parseUsage, inferThinkingMode, computeRunMetrics, isTransientFailure, createSessionGovernor, preflightProviderCheck, buildOpenCodeEnv, killProcessTree, selectOpenCodeModel, buildPrompt, parseArgs, isAllowanceFailure, readCopilotSessionErrors, runCopilotWithFallback, blockStillOpenTask, commitStagedTask, collectProcessOutput, createSessionConsole, hasInteractiveDesktop, sendTelegramPing, captureReviewBestEffort, validateStagingWorktree, writeState, recordPreflightFailure, deliverStagedTaskToMain, recoverPendingDelivery, runRequiredTaskChecks, boardTaskIsDone, commandFailureDetails, resolvePnpmCommand, mergeBoardQueues, syncBoardQueueFromMain, resolveAgyCommand, parseAgyUsageQuota, parseAgyUsage, main } from './runner.mjs';
 import { harvestTaskContext, runLocalScout } from './scout.mjs';
 test('runner helpers', () => {
   const out = '{"type":"step_finish","part":{"type":"step-finish","tokens":{"input":100,"output":50,"reasoning":25,"cache":{"read":900,"write":0}}}}\nnoise\n{"type":"text","part":{"type":"text","text":"x\\nlesson here"}}';
@@ -1116,6 +1116,96 @@ test('harvestTaskContext and runLocalScout build a grounded file/export brief wi
     assert.equal(sentBody.chat_template_kwargs.enable_thinking, true);
     assert.match(res.brief, /ai-reports\.ts/);
     assert.match(res.brief, /Local AI scout/);
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test('runLocalScout defaults to thinking=false (noReasoning) and agy helpers parse quota + stream-json', async () => {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-agy-test-'));
+  try {
+    fs.mkdirSync(path.join(repo, 'apps', 'hub', 'src', 'routes', 'study', 'calc'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'apps', 'hub', 'src', 'routes', 'study', 'calc', '+page.svelte'), '<script>\n</script>\n<div>calc</div>\n');
+    let sentBody = null;
+    const scout = await runLocalScout({
+      repoDir: repo,
+      taskLine: '- [ ] **DESIGN-SLICE-CALC-1:** /study/calc',
+      request: async (_url, opts) => {
+        sentBody = JSON.parse(opts.body);
+        return { ok: true, json: async () => ({ choices: [{ message: { content: '- Edit +page.svelte L1' } }] }) };
+      }
+    });
+    assert.equal(scout.usedLocalAi, true);
+    assert.equal(sentBody.reasoning_effort, 'none');
+    assert.equal(sentBody.chat_template_kwargs.enable_thinking, false);
+
+    assert.equal(costUsd({ provider: 'agy', model: 'gemini-4-neon-medium', inputMiss: 50000, output: 2000 }), 0);
+    assert.equal(inferThinkingMode('agy', 'gemini-4-neon-medium'), 'medium');
+    assert.equal(inferThinkingMode('agy', 'gemini-4-hydrogen-low'), 'low');
+    assert.equal(resolveAgyCommand('linux', '', ''), 'agy');
+
+    const quotaJson = JSON.stringify({
+      command: {
+        data: {
+          groups: [
+            {
+              name: 'Gemini Models',
+              buckets: [
+                { window: 'weekly', remaining_fraction: 0.933, reset_time: '2026-12-16T19:51:03Z' },
+                { window: '5h', remaining_fraction: 0.922, reset_time: '2026-12-10T08:31:10Z' }
+              ]
+            },
+            {
+              name: 'Claude and GPT models',
+              buckets: [
+                { window: 'weekly', remaining_fraction: 1 },
+                { window: '5h', remaining_fraction: 0.02 }
+              ]
+            }
+          ]
+        }
+      }
+    });
+    const gemQuota = parseAgyUsageQuota(quotaJson, 'gemini-4-neon-medium');
+    assert.equal(gemQuota.fiveHourPct, 92.2);
+    assert.equal(gemQuota.weeklyPct, 93.3);
+    const claudeQuota = parseAgyUsageQuota(quotaJson, 'claude-sonnet-5-5-medium');
+    assert.equal(claudeQuota.fiveHourPct, 2);
+
+    const healthy = await preflightProviderCheck(
+      { repoDir: repo, provider: 'agy', model: 'gemini-4-neon-medium' },
+      fetch,
+      {},
+      () => quotaJson
+    );
+    assert.equal(healthy.agyQuota.fiveHourPct, 92.2);
+
+    await assert.rejects(
+      () => preflightProviderCheck(
+        { repoDir: repo, provider: 'agy', model: 'claude-sonnet-5-5-medium', minAgyFiveHourPct: 5 },
+        fetch,
+        {},
+        () => quotaJson
+      ),
+      (err) => err?.code === 'AGY_LOW_QUOTA' && /5h 2%/.test(err.message)
+    );
+
+    const stream = [
+      JSON.stringify({ event: 'init', conversation_id: 'conv-123', init: { model: 'gemini-4-neon-medium' } }),
+      JSON.stringify({ event: 'step_update', conversation_id: 'conv-123', step_update: { step_index: 1, state: 'DONE', step_type: 'agent_response', usage: { input_tokens: 12000, output_tokens: 300, thinking_tokens: 100, cache_read_tokens: 10000 } } }),
+      JSON.stringify({ event: 'result', conversation_id: 'conv-123', result: { status: 'SUCCESS', response: 'Done.\nLesson: checked layout', num_turns: 2, usage: { input_tokens: 12000, output_tokens: 300, thinking_tokens: 100, cache_read_tokens: 10000 } } })
+    ].join('\n');
+    const usage = parseAgyUsage(stream);
+    assert.equal(usage.sessionId, 'conv-123');
+    assert.equal(usage.model, 'gemini-4-neon-medium');
+    assert.equal(usage.input_tokens, 12000);
+    assert.equal(usage.output_tokens, 300);
+    assert.equal(usage.thinking_tokens, 100);
+    assert.equal(usage.cache_read_tokens, 10000);
+    assert.equal(usage.inputMiss, 2000);
+    assert.equal(usage.visibleOutput, 200);
+    assert.equal(usage.steps, 2);
+    assert.equal(usage.lesson, 'Lesson: checked layout');
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });
   }
