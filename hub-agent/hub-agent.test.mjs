@@ -1202,7 +1202,7 @@ test('runLocalScout defaults to thinking=false (noReasoning) and agy helpers par
     assert.equal(usage.output_tokens, 300);
     assert.equal(usage.thinking_tokens, 100);
     assert.equal(usage.cache_read_tokens, 10000);
-    assert.equal(usage.inputMiss, 2000);
+    assert.equal(usage.inputMiss, 12000);
     assert.equal(usage.visibleOutput, 200);
     assert.equal(usage.steps, 2);
     assert.equal(usage.lesson, 'Lesson: checked layout');

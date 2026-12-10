@@ -181,7 +181,7 @@ export function parseAgyUsage(out) {
   const output_tokens = Number(u.output_tokens) || 0;
   const thinking_tokens = Number(u.thinking_tokens) || 0;
   const cache_read_tokens = Number(u.cache_read_tokens) || 0;
-  const inputMiss = input_tokens >= cache_read_tokens ? input_tokens - cache_read_tokens : input_tokens;
+  const inputMiss = input_tokens;
   const visibleOutput = Math.max(0, output_tokens - thinking_tokens);
   const steps = Number(finalResult?.num_turns) || stepCount || 1;
   const lesson = lastText.trim().split(/\r?\n/).filter(Boolean).pop() || '';
