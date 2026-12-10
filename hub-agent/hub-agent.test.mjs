@@ -1206,6 +1206,15 @@ test('runLocalScout defaults to thinking=false (noReasoning) and agy helpers par
     assert.equal(usage.visibleOutput, 200);
     assert.equal(usage.steps, 2);
     assert.equal(usage.lesson, 'Lesson: checked layout');
+
+    const multiStepStream = [
+      JSON.stringify({ event: 'init', conversation_id: 'conv-456', init: { model: 'gemini-pro-orchestrator-neon' } }),
+      JSON.stringify({ event: 'step_update', conversation_id: 'conv-456', step_update: { step_index: 1, state: 'DONE', step_type: 'agent_response', usage: { input_tokens: 100, output_tokens: 20, thinking_tokens: 5, cache_read_tokens: 0 } } }),
+      JSON.stringify({ event: 'step_update', conversation_id: 'conv-456', step_update: { step_index: 2, state: 'DONE', step_type: 'agent_response', usage: { input_tokens: 50, output_tokens: 10, thinking_tokens: 2, cache_read_tokens: 100 } } }),
+      JSON.stringify({ event: 'step_update', conversation_id: 'conv-456', step_update: { step_index: 3, state: 'DONE', step_type: 'agent_response', usage: { input_tokens: 40, output_tokens: 15, thinking_tokens: 3, cache_read_tokens: 150 } } }),
+      JSON.stringify({ event: 'result', conversation_id: 'conv-456', result: { status: 'SUCCESS', response: 'Done', num_turns: 1, usage: { input_tokens: 190, output_tokens: 45, thinking_tokens: 10, cache_read_tokens: 250 } } })
+    ].join('\n');
+    assert.equal(parseAgyUsage(multiStepStream).steps, 3);
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });
   }

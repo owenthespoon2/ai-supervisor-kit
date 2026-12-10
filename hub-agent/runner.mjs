@@ -168,7 +168,7 @@ export function parseAgyUsage(out) {
       if (typeof ev.init?.model === 'string' && ev.init.model) model = ev.init.model;
     } else if (ev.event === 'step_update' && ev.step_update) {
       const su = ev.step_update;
-      if (su.state === 'DONE' && (su.step_type === 'agent_response' || su.step_type === 'tool_call')) stepCount++;
+      if (su.state === 'DONE' && su.step_type === 'agent_response') stepCount++;
       if (typeof su.text_delta === 'string' && su.text_delta.trim()) lastText += su.text_delta;
     } else if (ev.event === 'result' && ev.result) {
       finalResult = ev.result;
@@ -183,7 +183,7 @@ export function parseAgyUsage(out) {
   const cache_read_tokens = Number(u.cache_read_tokens) || 0;
   const inputMiss = input_tokens;
   const visibleOutput = Math.max(0, output_tokens - thinking_tokens);
-  const steps = Number(finalResult?.num_turns) || stepCount || 1;
+  const steps = Math.max(stepCount, Number(finalResult?.num_turns) || 0) || 1;
   const lesson = lastText.trim().split(/\r?\n/).filter(Boolean).pop() || '';
   return {
     input: inputMiss,
@@ -358,7 +358,7 @@ export function createSessionGovernor({
         const su = ev.step_update.usage || {};
         const inTok = Number(su.input_tokens) || 0;
         const cr = Number(su.cache_read_tokens) || 0;
-        state.inputMiss += inTok >= cr ? inTok - cr : inTok;
+        state.inputMiss += inTok;
         state.cacheRead += cr;
         state.output += Number(su.output_tokens) || 0;
         state.reasoning += Number(su.thinking_tokens) || 0;
@@ -1409,20 +1409,21 @@ export async function main(argv) {
       recordCopilotUsage(stateDir, copilotAttempts, initialLogin, accountSwitch);
     } else if (isAgy) {
       const liveLogPath = path.join(stateDir, 'opencode-live.jsonl');
+      const maxAgyTurns = Math.max(Number(cfg.maxTurns) || 0, 80);
       let agySessionId = '';
       governor = createSessionGovernor({
         provider: cfg.provider,
         model,
         caps: cfg.caps,
         yenPerUsd: cfg.yenPerUsd || 150,
-        maxTurns: cfg.maxTurns ?? 36,
+        maxTurns: maxAgyTurns,
         maxRepeatErrors: cfg.maxRepeatErrors ?? 3,
-        maxSessionMs: (cfg.maxSessionMinutes ?? 20) * 60_000,
+        maxSessionMs: (cfg.maxSessionMinutes ?? 30) * 60_000,
         maxIdleMs: (cfg.maxIdleMinutes ?? 5) * 60_000,
         offPeak: !isPeak(new Date()),
         price: cfg.price,
         onStep: (gs) => writeState(stateDir, {
-          status: 'running', task: task.id, step: `step ${gs.steps}/${cfg.maxTurns ?? 36}`,
+          status: 'running', task: task.id, step: `step ${gs.steps}/${maxAgyTurns}`,
           provider: cfg.provider, model, ...(agySessionId ? { opencodeSessionId: agySessionId } : {}),
           yen: { total, day, task: 0 }
         })
@@ -1430,7 +1431,7 @@ export async function main(argv) {
       r = await runAgy(cfg, model, prompt, writeSessionOutput, governor, liveLogPath, (sid) => {
         agySessionId = sid;
         writeState(stateDir, {
-          status: 'running', task: task.id, step: `step ${governor.state.steps}/${cfg.maxTurns ?? 36}`,
+          status: 'running', task: task.id, step: `step ${governor.state.steps}/${maxAgyTurns}`,
           provider: cfg.provider, model, opencodeSessionId: sid, yen: { total, day, task: 0 }
         });
       });
@@ -1553,7 +1554,10 @@ export async function main(argv) {
         runRecord.attempt = 2;
       }
     }
-    if (r.code !== 0 || governor?.state.aborted) {
+    if (isAgy && au?.status === 'SUCCESS' && governor?.state.aborted?.reason?.startsWith('Turn cap reached')) {
+      governor.state.aborted = null;
+    }
+    if ((r.code !== 0 && !(isAgy && au?.status === 'SUCCESS')) || governor?.state.aborted) {
       const aborted = governor?.state.aborted;
       const failureStage = aborted?.failureStage || 'task';
       const nextStatus = aborted?.status || 'halted';
