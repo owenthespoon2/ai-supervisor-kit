@@ -980,14 +980,28 @@ export function syncBoardQueueFromMain(repoDir, deliveryRepoDir = null) {
   const hasOrigin = git(repoDir, ['remote']).split(/\r?\n/).includes('origin');
   const sourceRepo = !hasOrigin && deliveryRepoDir ? deliveryRepoDir : repoDir;
   git(sourceRepo, ['fetch', '--no-tags', 'origin', 'refs/heads/main']);
+  const mainHead = git(sourceRepo, ['rev-parse', 'FETCH_HEAD']);
   const mainText = git(sourceRepo, ['show', 'FETCH_HEAD:BOARD.md']);
   const boardPath = path.join(repoDir, 'BOARD.md');
   const stagingText = fs.readFileSync(boardPath, 'utf8');
   const merged = mergeBoardQueues(mainText, stagingText);
-  if (merged === stagingText) return false;
+
+  // Keep the staging code tree in lockstep with main so the AI never edits a
+  // stale snapshot (the root cause of delivery conflicts from the old
+  // "git apply --cached --3way" path). Fetch main's objects into a staging
+  // repo that has no origin remote, then rebuild index + worktree from main's
+  // tree. validateStagingWorktree runs before this and guarantees the
+  // worktree is clean, so no uncommitted AI work is ever discarded here.
+  if (!hasOrigin && deliveryRepoDir) {
+    const originUrl = git(deliveryRepoDir, ['remote', 'get-url', 'origin']);
+    git(repoDir, ['fetch', '--no-tags', '--force', originUrl, 'refs/heads/main']);
+  }
+  git(repoDir, ['read-tree', '-u', '--reset', `${mainHead}^{tree}`]);
   fs.writeFileSync(boardPath, merged);
+
+  if (!execHidden('git', ['status', '--porcelain'], { cwd: repoDir, encoding: 'utf8' }).trim()) return false;
   execHidden('git', ['diff', '--check'], { cwd: repoDir, stdio: 'pipe' });
-  execHidden('git', ['add', '--', 'BOARD.md'], { cwd: repoDir, stdio: 'pipe' });
+  execHidden('git', ['add', '-A'], { cwd: repoDir, stdio: 'pipe' });
   execHidden('git', ['commit', '-m', 'chore(agent): sync BOARD queue from main', '-m', 'Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>'], { cwd: repoDir, stdio: 'pipe' });
   return true;
 }
