@@ -102,7 +102,7 @@ test('breaker', () => {
   assert.equal(b.record(false), true);
 });
 
-import { parseUsage, inferThinkingMode, computeRunMetrics, isTransientFailure, createSessionGovernor, preflightProviderCheck, buildOpenCodeEnv, killProcessTree, selectOpenCodeModel, buildPrompt, parseArgs, isAllowanceFailure, readCopilotSessionErrors, runCopilotWithFallback, blockStillOpenTask, commitStagedTask, collectProcessOutput, createSessionConsole, hasInteractiveDesktop, sendTelegramPing, captureReviewBestEffort, validateStagingWorktree, writeState, recordPreflightFailure, deliverStagedTaskToMain, recoverPendingDelivery, runRequiredTaskChecks, boardTaskIsDone, commandFailureDetails, resolvePnpmCommand, mergeBoardQueues, syncBoardQueueFromMain, resolveAgyCommand, parseAgyUsageQuota, parseAgyUsage, main } from './runner.mjs';
+import { parseUsage, inferThinkingMode, computeRunMetrics, isTransientFailure, createSessionGovernor, preflightProviderCheck, buildOpenCodeEnv, killProcessTree, selectOpenCodeModel, selectAgyModelForQuota, shouldRetryTransientFailure, buildPrompt, parseArgs, isAllowanceFailure, readCopilotSessionErrors, runCopilotWithFallback, blockStillOpenTask, commitStagedTask, collectProcessOutput, createSessionConsole, hasInteractiveDesktop, sendTelegramPing, captureReviewBestEffort, validateStagingWorktree, writeState, recordPreflightFailure, deliverStagedTaskToMain, recoverPendingDelivery, runRequiredTaskChecks, boardTaskIsDone, commandFailureDetails, resolvePnpmCommand, mergeBoardQueues, syncBoardQueueFromMain, resolveAgyCommand, parseAgyUsageQuota, parseAgyUsage, main } from './runner.mjs';
 import { harvestTaskContext, runLocalScout } from './scout.mjs';
 test('runner helpers', () => {
   const out = '{"type":"step_finish","part":{"type":"step-finish","tokens":{"input":100,"output":50,"reasoning":25,"cache":{"read":900,"write":0}}}}\nnoise\n{"type":"text","part":{"type":"text","text":"x\\nlesson here"}}';
@@ -1187,8 +1187,16 @@ test('runLocalScout defaults to thinking=false (noReasoning) and agy helpers par
         {},
         () => quotaJson
       ),
-      (err) => err?.code === 'AGY_LOW_QUOTA' && /5h 2%/.test(err.message)
+      (err) => err?.code === 'AGY_LOW_QUOTA' && /5h 2%/.test(err.message) && err.quota?.fiveHourPct === 2 && err.quota?.fiveHourReset === null
     );
+
+    const agyGov = createSessionGovernor({ provider: 'agy', model: 'gemini-pro-orchestrator-neon', maxTurns: 160 });
+    agyGov.feedLine(JSON.stringify({ event: 'step_update', step_update: { state: 'DONE', step_type: 'agent_response', usage: { input_tokens: 400, cache_read_tokens: 1200, output_tokens: 80, thinking_tokens: 30 } } }));
+    assert.equal(agyGov.state.steps, 1);
+    assert.equal(agyGov.state.inputMiss, 400);
+    assert.equal(agyGov.state.cacheRead, 1200);
+    assert.equal(agyGov.state.output, 80);
+    assert.equal(agyGov.state.reasoning, 30);
 
     const stream = [
       JSON.stringify({ event: 'init', conversation_id: 'conv-123', init: { model: 'gemini-4-neon-medium' } }),
@@ -1215,7 +1223,153 @@ test('runLocalScout defaults to thinking=false (noReasoning) and agy helpers par
       JSON.stringify({ event: 'result', conversation_id: 'conv-456', result: { status: 'SUCCESS', response: 'Done', num_turns: 1, usage: { input_tokens: 190, output_tokens: 45, thinking_tokens: 10, cache_read_tokens: 250 } } })
     ].join('\n');
     assert.equal(parseAgyUsage(multiStepStream).steps, 3);
+
+    assert.deepEqual(
+      selectAgyModelForQuota('gemini-pro-orchestrator-neon', { fiveHourPct: 12 }, { autoStepDown: true }),
+      { model: 'gemini-4-carbon-medium', steppedDownFrom: 'gemini-pro-orchestrator-neon' }
+    );
+    assert.deepEqual(
+      selectAgyModelForQuota('gemini-pro-orchestrator-neon', { fiveHourPct: 35 }, { autoStepDown: true }),
+      { model: 'gemini-pro-orchestrator-neon', steppedDownFrom: null }
+    );
+    assert.deepEqual(
+      selectAgyModelForQuota('gemini-pro-orchestrator-neon', { fiveHourPct: 10 }, { autoStepDown: false }),
+      { model: 'gemini-pro-orchestrator-neon', steppedDownFrom: null }
+    );
+    assert.deepEqual(
+      selectAgyModelForQuota('gemini-4-hydrogen-low', { fiveHourPct: 10 }, { autoStepDown: true }),
+      { model: 'gemini-4-hydrogen-low', steppedDownFrom: null }
+    );
+    assert.equal(shouldRetryTransientFailure({ transient: true, attempt: 0, maxRetries: 2, stopFileExists: false }), true);
+    assert.equal(shouldRetryTransientFailure({ transient: true, attempt: 2, maxRetries: 2, stopFileExists: false }), false);
+    assert.equal(shouldRetryTransientFailure({ transient: true, attempt: 0, maxRetries: 2, stopFileExists: true }), false);
+    assert.equal(shouldRetryTransientFailure({ transient: false, attempt: 0, maxRetries: 2, stopFileExists: false }), false);
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test('withGitLockRetry retries transient index.lock errors and gives up on non-lock errors', async () => {
+  const { withGitLockRetry } = await import('./runner.mjs');
+  let calls = 0;
+  const delaysSeen = [];
+  const res = withGitLockRetry(() => {
+    calls++;
+    if (calls < 3) {
+      const err = new Error("fatal: Unable to create 'C:/repo/.git/index.lock': File exists.");
+      throw err;
+    }
+    return 'ok';
+  }, { delays: [10, 20, 30], wait: (ms) => delaysSeen.push(ms) });
+  assert.equal(res, 'ok');
+  assert.equal(calls, 3);
+  assert.deepEqual(delaysSeen, [10, 20]);
+
+  assert.throws(() => withGitLockRetry(() => {
+    throw new Error('fatal: not a git repository');
+  }, { delays: [10, 20], wait: () => assert.fail('should not retry non-lock error') }), /not a git repository/);
+});
+
+test('configurable token-saving features: resolveFeatures, selectAgyModelForTask, buildWarmVerifyHint, extractPreviewRoute', async () => {
+  const { resolveFeatures, selectAgyModelForTask, buildWarmVerifyHint, extractPreviewRoute } = await import('./runner.mjs');
+  const defaults = resolveFeatures({});
+  assert.equal(defaults.effortRouting, true);
+  assert.equal(defaults.warmVerifyHint, true);
+  assert.equal(defaults.designPreviewHook, true);
+
+  const toggled = resolveFeatures({ features: { effortRouting: false, warmVerifyHint: false } });
+  assert.equal(toggled.effortRouting, false);
+  assert.equal(toggled.warmVerifyHint, false);
+  assert.equal(toggled.designPreviewHook, true);
+
+  assert.deepEqual(
+    selectAgyModelForTask('gemini-pro-orchestrator-neon', '**X-1 [effort:low]:** test', { fiveHourPct: 80 }, {}),
+    { model: 'gemini-4-carbon-medium', steppedDownFrom: 'gemini-pro-orchestrator-neon', steppedDownReason: 'effort:low' }
+  );
+  // Claude runs stay in the Claude quota group, even if a Gemini stepDownModel is configured.
+  assert.deepEqual(
+    selectAgyModelForTask('claude-sonnet-5-5-high', '**X-1 [effort:low]:** test', { fiveHourPct: 80 }, { stepDownModel: 'gemini-4-carbon-medium' }),
+    { model: 'claude-sonnet-5-5-medium', steppedDownFrom: 'claude-sonnet-5-5-high', steppedDownReason: 'effort:low' }
+  );
+  assert.deepEqual(
+    selectAgyModelForTask('claude-opus-5-5-medium', '**X-1:** test', { fiveHourPct: 10 }, { autoStepDown: true }),
+    { model: 'claude-sonnet-5-5-medium', steppedDownFrom: 'claude-opus-5-5-medium', steppedDownReason: 'low-quota' }
+  );
+  assert.deepEqual(
+    selectAgyModelForTask('claude-sonnet-5-5-medium', '**X-1 [effort:low]:** test', { fiveHourPct: 10 }, { autoStepDown: true }),
+    { model: 'claude-sonnet-5-5-medium', steppedDownFrom: null, steppedDownReason: null }
+  );
+  assert.deepEqual(
+    selectAgyModelForTask('gemini-pro-orchestrator-neon', '**X-1 [model:opus] [effort:low]:** test', { fiveHourPct: 80 }, {}),
+    { model: 'gemini-pro-orchestrator-neon', steppedDownFrom: null, steppedDownReason: null }
+  );
+  assert.deepEqual(
+    selectAgyModelForTask('gemini-pro-orchestrator-neon', '**X-1 [effort:low]:** test', { fiveHourPct: 80 }, { features: { effortRouting: false } }),
+    { model: 'gemini-pro-orchestrator-neon', steppedDownFrom: null, steppedDownReason: null }
+  );
+
+  assert.match(buildWarmVerifyHint('verify-layout-fit.mjs 5191 /projects', defaults), /safe-server\.mjs/);
+  assert.equal(buildWarmVerifyHint('verify-layout-fit.mjs 5191 /projects', toggled), '');
+  assert.equal(extractPreviewRoute('Done-check (`verify-layout-fit.mjs 5191 /projects`).'), '/projects');
+  assert.equal(extractPreviewRoute('Redesign `/goals` (`apps/hub/...`).'), '/goals');
+  assert.equal(extractPreviewRoute('Redesign `/projects/[id]`'), '/projects');
+});
+
+test('autoRestartHub pulls origin/main and spawns restart-hub.ps1 detached', async () => {
+  const { resolveFeatures, syncAndRestartHubBestEffort } = await import('./runner.mjs');
+  assert.equal(resolveFeatures({}).autoRestartHub, true);
+  assert.equal(resolveFeatures({ features: { autoRestartHub: false } }).autoRestartHub, false);
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-restart-'));
+  try {
+    fs.mkdirSync(path.join(tmp, 'scripts'), { recursive: true });
+    fs.writeFileSync(path.join(tmp, 'scripts', 'restart-hub.ps1'), '# stub');
+    const execCalls = [];
+    const spawnCalls = [];
+    let unreffed = false;
+    const ok = syncAndRestartHubBestEffort(
+      { autoPushMain: true, deliveryRepoDir: tmp },
+      'TEST-1',
+      (cmd, args, opts) => { execCalls.push({ cmd, args, cwd: opts.cwd }); return ''; },
+      (cmd, args, opts) => { spawnCalls.push({ cmd, args, opts }); return { unref: () => { unreffed = true; } }; }
+    );
+    assert.equal(ok, true);
+    assert.deepEqual(execCalls, [{ cmd: 'git', args: ['pull', '--ff-only', 'origin', 'main'], cwd: tmp }]);
+    assert.equal(spawnCalls.length, 1);
+    assert.equal(spawnCalls[0].cmd, 'powershell.exe');
+    assert.equal(spawnCalls[0].opts.detached, true);
+    assert.equal(unreffed, true);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('extractRouteFromFiles and runDesignPreviewBestEffort trigger for any visible UI feature', async () => {
+  const { extractRouteFromFiles, runDesignPreviewBestEffort } = await import('./runner.mjs');
+  assert.equal(extractRouteFromFiles(['apps/hub/src/lib/server/hydro/pc-webcam.ts']), null);
+  assert.equal(extractRouteFromFiles(['apps/hub/src/routes/projects/[id]/hydro/HydroControl.svelte']), '/projects');
+  assert.equal(extractRouteFromFiles(['apps/hub/src/routes/study/learn/+page.svelte']), '/study/learn');
+  assert.equal(extractRouteFromFiles(['apps/hub/src/routes/+page.svelte']), '/');
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ui-preview-'));
+  try {
+    fs.mkdirSync(path.join(tmp, 'scripts'), { recursive: true });
+    fs.writeFileSync(path.join(tmp, 'scripts', 'send-design-preview.mjs'), '// stub');
+    const calls = [];
+    const ok = runDesignPreviewBestEffort(
+      { deliveryRepoDir: tmp },
+      { id: 'HYDRO-WEBCAM-4', line: 'Add PC webcam controls' },
+      'Added PC webcam controls in Hydro UI.',
+      ['apps/hub/src/routes/projects/[id]/hydro/HydroControl.svelte'],
+      (cmd, args) => { calls.push({ cmd, args }); return ''; }
+    );
+    assert.equal(ok, true);
+    assert.equal(calls.length, 1);
+    assert.ok(calls[0].args.includes('--route'));
+    assert.ok(calls[0].args.includes('/projects'));
+    assert.ok(calls[0].args.includes('--port'));
+    assert.ok(calls[0].args.includes('5173'));
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
   }
 });

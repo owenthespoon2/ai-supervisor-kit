@@ -289,6 +289,157 @@ export function isTransientFailure(text) {
   return /\b(?:429|502|503|504|ETIMEDOUT|ECONNRESET|ENOTFOUND|EAI_AGAIN|fetch failed|rate[\s_-]?limit|timeout)\b/i.test(String(text || ''));
 }
 
+const AGY_HEAVY_MODELS = new Set([
+  'gemini-pro-orchestrator-neon', 'gemini-4-neon-high',
+  'claude-opus-5-5-low', 'claude-opus-5-5-medium', 'claude-opus-5-5-high', 'claude-sonnet-5-5-high'
+]);
+
+const isClaudeFamily = (m) => /^(claude|gpt)/i.test(String(m || '').trim());
+
+/** Lighter model in the SAME quota group (never step a Claude run onto Gemini quota or vice versa). */
+export function agyStepDownModel(model, cfg = {}, key = 'stepDownModel') {
+  const wanted = cfg?.[key] || (key === 'lowEffortModel' ? cfg?.stepDownModel : '');
+  if (wanted && isClaudeFamily(wanted) === isClaudeFamily(model)) return wanted;
+  return isClaudeFamily(model) ? 'claude-sonnet-5-5-medium' : 'gemini-4-carbon-medium';
+}
+
+export function selectAgyModelForQuota(model, quota, cfg = {}) {
+  if (cfg?.autoStepDown !== true || !quota || typeof quota.fiveHourPct !== 'number') {
+    return { model, steppedDownFrom: null };
+  }
+  const threshold = Number(cfg.stepDownFiveHourPct ?? 20) || 20;
+  if (AGY_HEAVY_MODELS.has(model) && quota.fiveHourPct < threshold) {
+    return { model: agyStepDownModel(model, cfg), steppedDownFrom: model };
+  }
+  return { model, steppedDownFrom: null };
+}
+
+export const DEFAULT_FEATURES = {
+  effortRouting: true,
+  warmVerifyHint: true,
+  designPreviewHook: true,
+  autoRestartHub: true,
+  skipBlockingReview: true,
+  gitLockRetry: true,
+  idleTimeoutRetry: true
+};
+
+export function resolveFeatures(cfg = {}) {
+  const raw = cfg?.features && typeof cfg.features === 'object' ? cfg.features : {};
+  const out = {};
+  for (const [k, def] of Object.entries(DEFAULT_FEATURES)) {
+    out[k] = typeof raw[k] === 'boolean' ? raw[k] : def;
+  }
+  return out;
+}
+
+export function selectAgyModelForTask(model, taskLine = '', quota = null, cfg = {}) {
+  const features = resolveFeatures(cfg);
+  if (/\[model:[^\]]+\]/i.test(taskLine)) {
+    return { model, steppedDownFrom: null, steppedDownReason: null };
+  }
+  if (features.effortRouting && /\[effort:low\]/i.test(taskLine) && AGY_HEAVY_MODELS.has(model)) {
+    return {
+      model: agyStepDownModel(model, cfg, 'lowEffortModel'),
+      steppedDownFrom: model,
+      steppedDownReason: 'effort:low'
+    };
+  }
+  const byQuota = selectAgyModelForQuota(model, quota, cfg);
+  return {
+    ...byQuota,
+    steppedDownReason: byQuota.steppedDownFrom ? 'low-quota' : null
+  };
+}
+
+export function buildWarmVerifyHint(taskLine = '', features = DEFAULT_FEATURES) {
+  if (!features?.warmVerifyHint || !/verify-layout-fit\.mjs/i.test(taskLine)) return '';
+  return '\n\nToken/speed note: Batch your CSS/Svelte edits first, then run `safe-server.mjs --port 5191 --build` + `verify-layout-fit.mjs` once for final verification (always stop the temporary server before exiting).';
+}
+
+export function extractPreviewRoute(taskLine = '') {
+  const verifyMatch = String(taskLine).match(/verify-layout-fit\.mjs\s+\d+\s+(\/[^\s)`'"]+)/i);
+  const raw = verifyMatch?.[1] || String(taskLine).match(/`(\/[^`\s]+)`/)?.[1] || '/';
+  return raw.replace(/\/\[[^\]]+\].*$/, '') || '/';
+}
+
+export function extractRouteFromFiles(files = []) {
+  for (const rawFile of files) {
+    const norm = String(rawFile || '').replace(/\\/g, '/');
+    const m = norm.match(/^apps\/hub\/src\/routes\/(.*)\/[^/]+\.svelte$/);
+    const rootMatch = norm.match(/^apps\/hub\/src\/routes\/\+page\.svelte$/);
+    if (rootMatch) return '/';
+    if (!m) continue;
+    const segs = m[1].split('/').filter((seg) => seg && !seg.startsWith('('));
+    const dynIdx = segs.findIndex((seg) => seg.startsWith('['));
+    const kept = dynIdx >= 0 ? segs.slice(0, dynIdx) : segs;
+    return kept.length ? `/${kept.join('/')}` : '/';
+  }
+  return null;
+}
+
+export function runDesignPreviewBestEffort(cfg, task, summary = '', changedFiles = [], execFn = execHidden) {
+  const isSlice = /^DESIGN-SLICE-/i.test(task?.id || '');
+  const fileRoute = extractRouteFromFiles(changedFiles);
+  if (!isSlice && !fileRoute) return false;
+  const repoRoot = cfg.deliveryRepoDir || cfg.repoDir;
+  const script = path.join(repoRoot, 'scripts', 'send-design-preview.mjs');
+  if (!fs.existsSync(script)) return false;
+  const route = isSlice ? extractPreviewRoute(task.line) : fileRoute;
+  const cleanSummary = String(summary || task.line || '')
+    .replace(/\*\*/g, '')
+    .replace(/`+/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 600);
+  try {
+    execFn(process.execPath, [script, '--task', task.id, '--route', route, '--port', '5173', '--summary', cleanSummary], {
+      cwd: repoRoot,
+      stdio: 'pipe',
+      timeout: 45_000
+    });
+    return true;
+  } catch (error) {
+    console.warn(`[preview] ${task.id} Telegram preview failed (non-fatal): ${error instanceof Error ? error.message : String(error)}`);
+    return false;
+  }
+}
+
+export function syncAndRestartHubBestEffort(cfg, taskId, execFn = execHidden, spawnFn = spawn) {
+  const deliveryDir = cfg?.deliveryRepoDir;
+  if (!cfg?.autoPushMain || !deliveryDir) return false;
+  const restartScript = path.join(deliveryDir, 'scripts', 'restart-hub.ps1');
+  if (!fs.existsSync(restartScript)) return false;
+  try {
+    withGitLockRetry(() => execFn('git', ['pull', '--ff-only', 'origin', 'main'], {
+      cwd: deliveryDir,
+      stdio: 'pipe',
+      timeout: 30_000
+    }));
+  } catch (error) {
+    console.warn(`[hub-restart] git pull --ff-only skipped after ${taskId}: ${error instanceof Error ? error.message : String(error)}`);
+    return false;
+  }
+  try {
+    const child = spawnFn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', restartScript], {
+      cwd: deliveryDir,
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true
+    });
+    if (typeof child?.unref === 'function') child.unref();
+    console.log(`[hub-restart] Pulled main and triggered restart-hub.ps1 after ${taskId}.`);
+    return true;
+  } catch (error) {
+    console.warn(`[hub-restart] Could not spawn restart-hub.ps1 after ${taskId}: ${error instanceof Error ? error.message : String(error)}`);
+    return false;
+  }
+}
+
+export function shouldRetryTransientFailure({ transient, attempt, maxRetries, stopFileExists }) {
+  return Boolean(transient && !stopFileExists && attempt < maxRetries);
+}
+
 export function createSessionGovernor({
   provider = 'deepseek',
   model = '',
@@ -426,6 +577,7 @@ export async function preflightProviderCheck(cfg, request = fetch, env = process
     if (quota.fiveHourPct < minFiveHour || quota.weeklyPct < minWeekly) {
       const err = new Error(`Antigravity quota low: 5h ${quota.fiveHourPct}% / weekly ${quota.weeklyPct}% (floor ${minFiveHour}%/${minWeekly}%).`);
       err.code = 'AGY_LOW_QUOTA';
+      err.quota = quota;
       throw err;
     }
     if (quota.fiveHourPct < warnPct || quota.weeklyPct < warnPct) {
@@ -704,8 +856,26 @@ export function commitStagedTask(repoDir, taskId) {
   return execHidden('git', ['rev-parse', 'HEAD'], { cwd: repoDir, encoding: 'utf8' }).trim();
 }
 
+const GIT_LOCK_RE = /index\.lock|Unable to create .*\.lock/i;
+
+function sleepSync(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+export function withGitLockRetry(fn, { delays = [400, 800, 1200, 1600], wait = sleepSync } = {}) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return fn();
+    } catch (error) {
+      const msg = `${error instanceof Error ? error.message : String(error)}\n${error?.stderr ? String(error.stderr) : ''}`;
+      if (!GIT_LOCK_RE.test(msg) || attempt >= delays.length) throw error;
+      wait(delays[attempt]);
+    }
+  }
+}
+
 function git(repoDir, args, options = {}) {
-  return execHidden('git', args, { cwd: repoDir, encoding: 'utf8', ...options }).trim();
+  return withGitLockRetry(() => execHidden('git', args, { cwd: repoDir, encoding: 'utf8', ...options }).trim());
 }
 
 function boardTaskLineStatus(line) {
@@ -971,8 +1141,8 @@ export function deliverStagedTaskToMain(repoDir, taskCommit, taskId, stateDir, d
 export function markLocalTaskDone(repoDir, taskId, note = 'Delivered to main after checks passed.') {
   const script = path.join(repoDir, 'scripts', 'board.mjs');
   execHidden(process.execPath, [script, 'done', taskId, note], { cwd: repoDir, stdio: 'pipe' });
-  execHidden('git', ['add', '--', 'BOARD.md'], { cwd: repoDir, stdio: 'pipe' });
-  execHidden('git', ['commit', '-m', `chore(agent): record ${taskId} delivery`, '-m', 'Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>'], { cwd: repoDir, stdio: 'pipe' });
+  withGitLockRetry(() => execHidden('git', ['add', '--', 'BOARD.md'], { cwd: repoDir, stdio: 'pipe' }));
+  withGitLockRetry(() => execHidden('git', ['commit', '-m', `chore(agent): record ${taskId} delivery`, '-m', 'Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>'], { cwd: repoDir, stdio: 'pipe' }));
   return git(repoDir, ['rev-parse', 'HEAD']);
 }
 
@@ -1134,7 +1304,8 @@ function runAgy(cfg, model, prompt, write, governor = null, liveLogPath = null, 
   }
   let seenSession = '';
   const t0 = Date.now();
-  const args = ['-p', prompt, '--output-format', 'stream-json', '--mode', cfg.agyMode || 'auto', '--model', model, '--disable-slash-commands'];
+  const args = ['-p', prompt, '--output-format', 'stream-json', '--model', model, '--disable-slash-commands'];
+  if (cfg.agyMode) args.push('--mode', cfg.agyMode);
   if (cfg.dangerouslySkipPermissions === true) args.push('--dangerously-skip-permissions');
   const p = spawn(resolveAgyCommand(), args, { cwd: cfg.repoDir, stdio: ['ignore', 'pipe', 'pipe'], shell: false, windowsHide: true });
   return collectProcessOutput(p, t0, write, (line, child) => {
@@ -1313,7 +1484,9 @@ export async function main(argv) {
         }
       }
     }
-    const prompt = buildPrompt(tpl, cfg.repoDir, task.line, scoutBrief);
+    const features = resolveFeatures(cfg);
+    const activeFeatures = Object.entries(features).filter(([, on]) => on).map(([k]) => k);
+    const prompt = buildPrompt(tpl, cfg.repoDir, task.line, scoutBrief) + buildWarmVerifyHint(task.line, features);
     const estNext = (cfg.provider === 'copilot' || isCli || isAgy) ? 0 : avg;
     const d = decide({ spent: { task: 0, day, total }, caps: cfg.caps, estNext, offPeakOnly: cfg.offPeakOnly, peak: isPeak(new Date()) });
 
@@ -1324,7 +1497,7 @@ export async function main(argv) {
       const dryCmd = isCli
         ? `copilot -p "<prompt>" --model ${model} --output-format json --no-ask-user --allow-all`
         : isAgy
-          ? `agy -p "<prompt>" --output-format stream-json --mode ${cfg.agyMode || 'auto'} --model ${model}`
+          ? `agy -p "<prompt>" --output-format stream-json${cfg.agyMode ? ` --mode ${cfg.agyMode}` : ''} --model ${model}`
           : `opencode --standalone run --format json --auto -m ${model} "<prompt>"`;
       console.log(`command: ${dryCmd}\n--- prompt ---\n${prompt}`);
       return 0;
@@ -1335,12 +1508,21 @@ export async function main(argv) {
       await sendTelegramPing(cfg, `Agent paused before task ${task.id || '(unknown)'}: ${d.reason}`);
       return 0;
     }
+    let preflight = null;
     try {
-      await preflightProviderCheck(cfg);
+      preflight = await preflightProviderCheck(cfg);
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
       if (error?.code === 'AGY_LOW_QUOTA') {
-        writeState(stateDir, { status: 'paused', task: task.id, reason, yen: { total, day, task: 0 } });
+        writeState(stateDir, {
+          status: 'paused',
+          pauseKind: 'agy-quota',
+          resumeAfter: error.quota?.fiveHourReset || null,
+          quota: error.quota || null,
+          task: task.id,
+          reason,
+          yen: { total, day, task: 0 }
+        });
         console.log('paused:', reason);
         await sendTelegramPing(cfg, `Agent paused before task ${task.id || '(unknown)'}: ${reason}`);
         return 0;
@@ -1350,14 +1532,56 @@ export async function main(argv) {
       await sendTelegramPing(cfg, `Agent preflight failed for ${task.id}: ${reason}`);
       return 1;
     }
-    writeState(stateDir, { status: 'running', task: task.id, step: isAgy ? 'agy session' : 'opencode session', provider: cfg.provider, model, yen: { total, day, task: 0 } });
-    await sendTelegramPing(cfg, `Agent task started: ${task.id || '(unknown)'}\nProvider/model: ${cfg.provider} / ${model}`);
+    let steppedDownFrom = null;
+    let steppedDownReason = null;
+    if (isAgy) {
+      const chosen = selectAgyModelForTask(model, task.line, preflight?.agyQuota, cfg);
+      if (chosen.steppedDownFrom) {
+        steppedDownFrom = chosen.steppedDownFrom;
+        steppedDownReason = chosen.steppedDownReason;
+        model = chosen.model;
+        console.log(`[agy] Stepping down ${steppedDownFrom} -> ${model} (${steppedDownReason}${preflight?.agyQuota ? `, 5h ${preflight.agyQuota.fiveHourPct}%` : ''})`);
+      }
+    }
+    writeState(stateDir, {
+      status: 'running',
+      task: task.id,
+      step: isAgy ? 'agy session' : 'opencode session',
+      provider: cfg.provider,
+      model,
+      ...(steppedDownFrom ? { steppedDownFrom } : {}),
+      yen: { total, day, task: 0 }
+    });
+    await sendTelegramPing(cfg, `Agent task started: ${task.id || '(unknown)'}\nProvider/model: ${cfg.provider} / ${model}${steppedDownFrom ? ` (stepped down from ${steppedDownFrom})` : ''}`);
     const writeSessionOutput = createSessionConsole({ stateDir, taskId: task.id, provider: cfg.provider });
     let r;
     let accountSwitch = null;
     let copilotAttempts = [];
     let initialLogin = null;
     let governor = null;
+    let cu = null;
+    let u = null;
+    let activeModel = model;
+    let runCostUsd = 0;
+    let yen = 0;
+    let taskYen = 0;
+    let runRecord = null;
+    let tokensRecord = null;
+    let baseDiff = { diffFiles: 0, diffLines: 0 };
+    const notifyTaskEnd = (result, commit = null, detail = '') => {
+      const lines = [
+        `Agent task ended: ${task.id || '(unknown)'}`,
+        `Result: ${result}`,
+        `Commit: ${commit || 'none'}`,
+        `Premium requests: ${cu?.premiumRequests ?? 0}`,
+        `Model: ${activeModel}`,
+        `Cost: $${runCostUsd.toFixed(4)} (${taskYen} yen)`,
+        `Lesson: ${u?.lesson || 'none'}`
+      ];
+      if (detail) lines.push(`Detail: ${detail}`);
+      return sendTelegramPing(cfg, lines.join('\n'));
+    };
+    const maxTransientRetries = Math.max(0, Number(cfg.maxTransientRetries ?? 2) || 0);
     const runOpenCodeAttempt = async (attemptModel, attemptPrompt) => {
       let opencodeSessionId = '';
       const liveLogPath = path.join(stateDir, 'opencode-live.jsonl');
@@ -1392,6 +1616,7 @@ export async function main(argv) {
       });
       return { res: out, gov: attemptGovernor };
     };
+    for (let transientAttempt = 0; ; transientAttempt++) {
     if (isCli) {
       initialLogin = await activeCopilotLogin(cfg);
       cfg.usageDir = stateDir;
@@ -1409,7 +1634,7 @@ export async function main(argv) {
       recordCopilotUsage(stateDir, copilotAttempts, initialLogin, accountSwitch);
     } else if (isAgy) {
       const liveLogPath = path.join(stateDir, 'opencode-live.jsonl');
-      const maxAgyTurns = Math.max(Number(cfg.maxTurns) || 0, 80);
+      const maxAgyTurns = Math.max(Number(cfg.maxTurns) || 0, 160);
       let agySessionId = '';
       governor = createSessionGovernor({
         provider: cfg.provider,
@@ -1418,7 +1643,7 @@ export async function main(argv) {
         yenPerUsd: cfg.yenPerUsd || 150,
         maxTurns: maxAgyTurns,
         maxRepeatErrors: cfg.maxRepeatErrors ?? 3,
-        maxSessionMs: (cfg.maxSessionMinutes ?? 30) * 60_000,
+        maxSessionMs: (cfg.maxSessionMinutes ?? 45) * 60_000,
         maxIdleMs: (cfg.maxIdleMinutes ?? 5) * 60_000,
         offPeak: !isPeak(new Date()),
         price: cfg.price,
@@ -1440,16 +1665,30 @@ export async function main(argv) {
       r = first.res;
       governor = first.gov;
     }
-    const cu = isCli ? parseCopilotUsage(r.out) : null;
+    cu = isCli ? parseCopilotUsage(r.out) : null;
     const au = isAgy ? parseAgyUsage(r.out) : null;
-    const u = isCli
+    if (isAgy && au && governor?.state && au.input_tokens === 0 && au.cache_read_tokens === 0 && au.output_tokens === 0) {
+      const gs = governor.state;
+      au.input = gs.inputMiss;
+      au.inputMiss = gs.inputMiss;
+      au.cacheRead = gs.cacheRead;
+      au.output = gs.output;
+      au.reasoning = gs.reasoning;
+      au.visibleOutput = Math.max(0, gs.output - gs.reasoning);
+      au.input_tokens = gs.inputMiss;
+      au.output_tokens = gs.output;
+      au.thinking_tokens = gs.reasoning;
+      au.cache_read_tokens = gs.cacheRead;
+      au.steps = Math.max(au.steps, gs.steps);
+    }
+    u = isCli
       ? { input: 0, inputMiss: 0, output: 0, visibleOutput: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0, steps: 0, lesson: cu?.lesson || '' }
       : isAgy
         ? au
         : parseUsage(r.out);
-    let activeModel = cu?.model || au?.model || model;
+    activeModel = cu?.model || au?.model || model;
     const peakNow = isPeak(new Date());
-    let runCostUsd = (isCli || isAgy) ? 0 : costUsd({
+    runCostUsd = (isCli || isAgy) ? 0 : costUsd({
       provider: cfg.provider,
       model: activeModel,
       input: u.input + u.cacheRead + u.cacheWrite,
@@ -1461,24 +1700,11 @@ export async function main(argv) {
       offPeak: !peakNow,
       price: cfg.price
     });
-    let yen = runCostUsd * (cfg.yenPerUsd || 150);
-    let taskYen = Math.round(yen * 100) / 100;
-    const notifyTaskEnd = (result, commit = null, detail = '') => {
-      const lines = [
-        `Agent task ended: ${task.id || '(unknown)'}`,
-        `Result: ${result}`,
-        `Commit: ${commit || 'none'}`,
-        `Premium requests: ${cu?.premiumRequests ?? 0}`,
-        `Model: ${activeModel}`,
-        `Cost: $${runCostUsd.toFixed(4)} (${taskYen} yen)`,
-        `Lesson: ${u.lesson || 'none'}`
-      ];
-      if (detail) lines.push(`Detail: ${detail}`);
-      return sendTelegramPing(cfg, lines.join('\n'));
-    };
+    yen = runCostUsd * (cfg.yenPerUsd || 150);
+    taskYen = Math.round(yen * 100) / 100;
     total += yen; day += yen;
     const repo = cfg.projectLabel || (path.basename(cfg.repoDir).toLowerCase() === 'staging' ? path.basename(path.dirname(cfg.repoDir)) : path.basename(cfg.repoDir));
-    const tokensRecord = {
+    tokensRecord = {
       in: u.input,
       inputMiss: u.inputMiss,
       cacheRead: u.cacheRead,
@@ -1493,11 +1719,11 @@ export async function main(argv) {
         cache_read_tokens: au?.cache_read_tokens ?? 0
       } : {})
     };
-    const baseDiff = cu ? { diffFiles: cu.filesModified?.length || 0, diffLines: (cu.linesAdded || 0) + (cu.linesRemoved || 0) } : { diffFiles: 0, diffLines: 0 };
-    const runRecord = {
+    baseDiff = cu ? { diffFiles: cu.filesModified?.length || 0, diffLines: (cu.linesAdded || 0) + (cu.linesRemoved || 0) } : { diffFiles: 0, diffLines: 0 };
+    runRecord = {
       ts: new Date().toISOString(), task: task.id, taskId: task.id, projectId: cfg.projectId || undefined, project: repo, repo, repoDir: cfg.repoDir,
       runner: 'hub-agent', experiment: cfg.experiment || process.env.TOKEN_EXPERIMENT || undefined,
-      provider: cfg.provider, model: activeModel, route: cfg.route || undefined,
+      provider: cfg.provider, model: activeModel, ...(steppedDownFrom ? { steppedDownFrom, steppedDownReason } : {}), features: activeFeatures, route: cfg.route || undefined,
       thinking: inferThinkingMode(cfg.provider, activeModel, cfg), peak: peakNow,
       premiumRequests: cu ? cu.premiumRequests : undefined, accountSwitch, sessionId: r.sessionId,
       tokens: tokensRecord,
@@ -1560,31 +1786,86 @@ export async function main(argv) {
     if ((r.code !== 0 && !(isAgy && au?.status === 'SUCCESS')) || governor?.state.aborted) {
       const aborted = governor?.state.aborted;
       const failureStage = aborted?.failureStage || 'task';
-      const nextStatus = aborted?.status || 'halted';
-      const reason = aborted?.reason || `Agent command exited with code ${r.code}.`;
+      let nextStatus = aborted?.status || 'halted';
+      let reason = aborted?.reason || `Agent command exited with code ${r.code}.`;
       const stderr = tail(r.stderr);
-      const transient = !aborted && isTransientFailure(`${reason}\n${stderr}`);
+      let pauseMeta = {};
+      if (isAgy && !aborted && r.code !== 0) {
+        let quota = null;
+        try {
+          const rawQuota = execHidden(resolveAgyCommand(), ['usage', '--json'], { cwd: cfg.repoDir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 15_000 });
+          quota = parseAgyUsageQuota(rawQuota, model);
+        } catch { /* best-effort quota check */ }
+        const minFiveHour = Number(cfg.minAgyFiveHourPct ?? 5) || 0;
+        const minWeekly = Number(cfg.minAgyWeeklyPct ?? 5) || 0;
+        const lowQuota = quota && (quota.fiveHourPct < minFiveHour || quota.weeklyPct < minWeekly);
+        const quotaMsg = isAllowanceFailure(`${reason}\n${stderr}\n${tail(r.out)}`) || /quota|5[- ]?hour|rate[ _-]?limit|\b429\b/i.test(`${stderr}\n${tail(r.out)}`);
+        if (lowQuota || quotaMsg) {
+          nextStatus = 'paused';
+          pauseMeta = {
+            pauseKind: 'agy-quota',
+            resumeAfter: quota?.fiveHourReset || null,
+            quota: quota || null
+          };
+          if (lowQuota) {
+            reason = `Antigravity quota exhausted mid-task: 5h ${quota.fiveHourPct}% / weekly ${quota.weeklyPct}%.`;
+          }
+        }
+      }
+      const idleRetry = features.idleTimeoutRetry
+        && aborted?.failureStage === 'loop-breaker'
+        && /Session idle timeout/i.test(reason)
+        && nextStatus !== 'paused'
+        && transientAttempt === 0
+        && !fs.existsSync(stopFile);
+      const transient = idleRetry || (!aborted && nextStatus !== 'paused' && isTransientFailure(`${reason}\n${stderr}`));
+      const maxRetries = idleRetry ? Math.max(1, maxTransientRetries) : maxTransientRetries;
+      if (shouldRetryTransientFailure({ transient, attempt: transientAttempt, maxRetries, stopFileExists: fs.existsSync(stopFile) })) {
+        const waitMs = 15_000 * (transientAttempt + 1);
+        console.log(`${idleRetry ? 'Idle timeout' : 'Transient error'} on ${task.id}, retrying (${transientAttempt + 1}/${maxRetries}) in ${waitMs / 1000}s...`);
+        writeState(stateDir, {
+          status: 'running',
+          task: task.id,
+          step: `transient retry ${transientAttempt + 1}/${maxTransientRetries}`,
+          provider: cfg.provider,
+          model: activeModel,
+          yen: { total, day, task: taskYen }
+        });
+        await new Promise((res) => setTimeout(res, waitMs));
+        continue;
+      }
       const metrics = computeRunMetrics({ tokens: tokensRecord, steps: u.steps, durationMs: r.ms, costUsdValue: runCostUsd, costYen: yen, ...baseDiff });
-      writeState(stateDir, { status: nextStatus, task: task.id, step: nextStatus === 'paused' ? 'cap paused' : 'task failed', reason, failure: { stage: failureStage, exitCode: r.code, stderr, transient }, yen: { total, day, task: taskYen } });
+      writeState(stateDir, {
+        status: nextStatus,
+        ...pauseMeta,
+        task: task.id,
+        step: nextStatus === 'paused' ? (pauseMeta.pauseKind === 'agy-quota' ? 'quota paused' : 'cap paused') : 'task failed',
+        reason,
+        failure: { stage: failureStage, exitCode: r.code, stderr, transient },
+        yen: { total, day, task: taskYen }
+      });
       fs.appendFileSync(runsFile, JSON.stringify({ ...runRecord, metrics, result: nextStatus === 'paused' ? 'paused' : 'fail', failureStage, checkStatus: 'not-recorded', error: reason, stderr: stderr || undefined }) + '\n');
       await notifyTaskEnd(nextStatus, null, `${reason}\nRespond with /agent retry ${task.id}, /agent skip ${task.id}, or /agent stop.`);
       return nextStatus === 'paused' ? 0 : 1;
+    }
+    break;
     }
 
     let taskCommit = null;
     let deliveredCommit = null;
     let reviewError = null;
     let checks = [];
+    let files = [];
     let checksPassed = false;
     let stage = 'checks';
     try {
-      const files = changedTaskFiles(cfg.repoDir);
+      files = changedTaskFiles(cfg.repoDir);
       checks = runRequiredTaskChecks(cfg.repoDir, files);
       checksPassed = true;
       stage = 'commit';
       taskCommit = commitStagedTask(cfg.repoDir, task.id);
       console.log(`staged commit: ${taskCommit}`);
-      if (cfg.skipReview) console.log('Review capture skipped for a project without the Hub review integration.');
+      if (cfg.skipReview || (features.skipBlockingReview && cfg.autoPushMain)) console.log(cfg.autoPushMain ? 'Review capture skipped when autoPushMain is enabled.' : 'Review capture skipped for a project without the Hub review integration.');
       else reviewError = await captureReviewBestEffort(() => captureReview(cfg, taskCommit));
       stage = 'delivery';
       if (cfg.autoPushMain) deliveredCommit = deliverStagedTaskToMain(cfg.repoDir, taskCommit, task.id, stateDir, cfg.deliveryRepoDir);
@@ -1622,6 +1903,8 @@ export async function main(argv) {
     fs.appendFileSync(runsFile, JSON.stringify({ ...runRecord, metrics, commit: finalCommit, stagedCommit: taskCommit, result: 'done', failureStage: null, checkStatus: 'passed', checks, lesson: u.lesson, reviewError: reviewError || undefined }) + '\n');
     writeState(stateDir, { status: 'running', task: task.id, step: deliveredCommit ? 'delivered to main' : 'checks passed', commit: finalCommit, yen: { total, day, task: taskYen } });
     await notifyTaskEnd('done', finalCommit, [...checks, ...(reviewError ? [reviewError] : [])].join('; '));
+    if (features.designPreviewHook) runDesignPreviewBestEffort(cfg, task, u.lesson || '', files);
+    if (features.autoRestartHub && deliveredCommit) syncAndRestartHubBestEffort(cfg, task.id);
     if (breaker.record(r.code === 0)) {
       const reason = `${breaker.fails} failures in a row`;
       writeState(stateDir, { status: 'halted', task: task.id, reason, yen: { total, day } });
