@@ -296,11 +296,49 @@ const AGY_HEAVY_MODELS = new Set([
 
 const isClaudeFamily = (m) => /^(claude|gpt)/i.test(String(m || '').trim());
 
+const CLAUDE_STEP_DOWN = {
+  'claude-opus-5-5-high': 'claude-sonnet-5-5-high',
+  'claude-opus-5-5-medium': 'claude-sonnet-5-5-high',
+  'claude-opus-5-5-low': 'claude-sonnet-5-5-medium',
+  'claude-sonnet-5-5-high': 'claude-sonnet-5-5-medium'
+};
+
+/**
+ * Per-task provider routing from a BOARD tag: `[runner:deepseek]` (backend grinding, cheap),
+ * `[runner:claude]` / `[runner:gemini]` (agy). Returns config overrides or null.
+ */
+export function taskRunnerOverride(taskLine = '', cfg = {}) {
+  const m = String(taskLine).match(/\[runner:(deepseek|claude|gemini)\]/i);
+  if (!m) return null;
+  const kind = m[1].toLowerCase();
+  if (kind === 'deepseek') {
+    return { provider: 'deepseek', model: cfg.deepseekModel || 'deepseek/deepseek-flash-thinking', smallModel: 'deepseek/deepseek-flash', offPeakOnly: true, maxTurns: Number(cfg.deepseekMaxTurns) || 60, experiment: cfg.deepseekExperiment || 'deepseek-flash-v1' };
+  }
+  const wantClaude = kind === 'claude';
+  const sameFamily = cfg.provider === 'agy' && isClaudeFamily(cfg.model) === wantClaude;
+  if (sameFamily) return { provider: 'agy', model: cfg.model };
+  return wantClaude
+    ? { provider: 'agy', model: cfg.claudeModel || 'claude-opus-5-5-medium', smallModel: 'claude-sonnet-5-5-low', experiment: 'agy-claude-v1' }
+    : { provider: 'agy', model: cfg.geminiModel || 'gemini-pro-orchestrator-neon', smallModel: 'gemini-4-hydrogen-low', experiment: 'agy-gemini-v1' };
+}
+
+export function applyTaskRunner(cfg, taskLine = '') {
+  const o = taskRunnerOverride(taskLine, cfg);
+  if (!o || (o.provider === cfg.provider && o.model === cfg.model)) return cfg;
+  return { ...cfg, ...o, routedFrom: `${cfg.provider}/${cfg.model}` };
+}
+
+/** True when the task line is routed off agy (so it can still run while agy quota is low). */
+export function isNonAgyRouted(taskLine = '', cfg = {}) {
+  const o = taskRunnerOverride(taskLine, cfg);
+  return Boolean(o && o.provider !== 'agy');
+}
+
 /** Lighter model in the SAME quota group (never step a Claude run onto Gemini quota or vice versa). */
 export function agyStepDownModel(model, cfg = {}, key = 'stepDownModel') {
   const wanted = cfg?.[key] || (key === 'lowEffortModel' ? cfg?.stepDownModel : '');
   if (wanted && isClaudeFamily(wanted) === isClaudeFamily(model)) return wanted;
-  return isClaudeFamily(model) ? 'claude-sonnet-5-5-medium' : 'gemini-4-carbon-medium';
+  return isClaudeFamily(model) ? (CLAUDE_STEP_DOWN[model] || 'claude-sonnet-5-5-medium') : 'gemini-4-carbon-medium';
 }
 
 export function selectAgyModelForQuota(model, quota, cfg = {}) {
@@ -1397,6 +1435,7 @@ export async function main(argv) {
   const billableRuns = runs.filter((run) => run.result !== 'delivery-recovered');
   const avg = billableRuns.length ? total / billableRuns.length : 100; // yen estimate per task step
   let resumeTaskId = cfg.resumeTaskId;
+  let quotaBlocked = null;
 
   if (args.recoverDelivery) {
     try {
@@ -1419,7 +1458,15 @@ export async function main(argv) {
       return 1;
     }
     const board = fs.readFileSync(path.join(cfg.repoDir, 'BOARD.md'), 'utf8');
-    let task = pickTask(board, cfg.taskId);
+    // While agy quota is low, only tasks routed to another provider (e.g. [runner:deepseek]) may run.
+    const queueFilter = quotaBlocked ? (l) => isNonAgyRouted(l, cfg) : null;
+    const quotaPausedNoWork = () => {
+      writeState(stateDir, { ...quotaBlocked.state, yen: { total, day, task: 0 } });
+      console.log('paused:', quotaBlocked.state.reason, '(no [runner:deepseek] task left)');
+      return 0;
+    };
+    let task = pickTask(board, cfg.taskId, queueFilter);
+    if (!task && quotaBlocked) return quotaPausedNoWork();
     if (!task) { writeState(stateDir, { status: 'idle', reason: 'no open task', yen: { total, day } }); console.log('no open task'); return 0; }
     if (!task.id && !args.dryRun) { writeState(stateDir, { status: 'halted', reason: 'open BOARD task has no task ID', yen: { total, day } }); console.error('open BOARD task has no task ID'); return 1; }
     if (!args.dryRun) {
@@ -1431,7 +1478,8 @@ export async function main(argv) {
         if (!worktree.resumed) {
           syncBoardQueueFromMain(cfg.repoDir, cfg.deliveryRepoDir);
           const syncedBoard = fs.readFileSync(path.join(cfg.repoDir, 'BOARD.md'), 'utf8');
-          task = pickTask(syncedBoard, cfg.taskId);
+          task = pickTask(syncedBoard, cfg.taskId, queueFilter);
+          if (!task && quotaBlocked) return quotaPausedNoWork();
           if (!task) {
             writeState(stateDir, { status: 'idle', reason: 'no open runnable task after main/staging BOARD sync', yen: { total, day } });
             console.log('no open runnable task after main/staging BOARD sync');
@@ -1446,6 +1494,8 @@ export async function main(argv) {
         return 1;
       }
     }
+    cfg = applyTaskRunner(cfg, task.line);
+    if (cfg.routedFrom) console.log(`[route] ${task.id}: ${cfg.routedFrom} -> ${cfg.provider}/${cfg.model} (task [runner:] tag)`);
     const isCli = cfg.provider === 'copilot-cli';
     const isAgy = cfg.provider === 'agy';
     let model = isCli ? copilotModel(cfg, task.id) : isAgy ? (cfg.model || 'gemini-4-neon-medium') : selectOpenCodeModel(cfg, task.line);
@@ -1503,6 +1553,16 @@ export async function main(argv) {
       return 0;
     }
     if (d.action === 'pause') {
+      if (cfg.routedFrom && /peak hours/i.test(d.reason || '')) {
+        // A [runner:deepseek] task during JST peak: wait in-process for off-peak instead of parking the whole queue.
+        writeState(stateDir, { status: 'running', task: task.id, step: 'waiting for DeepSeek off-peak (JST 13:00 / 19:00)', provider: cfg.provider, model, yen: { total, day, task: 0 } });
+        console.log(`[route] ${task.id}: waiting for off-peak before DeepSeek`);
+        while (isPeak(new Date())) {
+          if (fs.existsSync(stopFile)) { writeState(stateDir, { status: 'stopped', yen: { total, day } }); console.log('stopped'); return 0; }
+          await new Promise((r) => setTimeout(r, 60_000));
+        }
+        continue;
+      }
       writeState(stateDir, { status: 'paused', task: task.id, reason: d.reason, yen: { total, day, task: 0 } });
       console.log('paused:', d.reason);
       await sendTelegramPing(cfg, `Agent paused before task ${task.id || '(unknown)'}: ${d.reason}`);
@@ -1514,6 +1574,21 @@ export async function main(argv) {
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
       if (error?.code === 'AGY_LOW_QUOTA') {
+        const quotaState = {
+          status: 'paused',
+          pauseKind: 'agy-quota',
+          resumeAfter: error.quota?.fiveHourReset || null,
+          quota: error.quota || null,
+          task: task.id,
+          reason
+        };
+        const freshBoard = fs.readFileSync(path.join(cfg.repoDir, 'BOARD.md'), 'utf8');
+        if (!quotaBlocked && cfg.quotaFallback !== false && pickTask(freshBoard, cfg.taskId, (l) => isNonAgyRouted(l, cfg))) {
+          quotaBlocked = { state: quotaState };
+          console.log(`[route] ${reason} Skipping agy tasks; continuing with [runner:deepseek] tasks.`);
+          await sendTelegramPing(cfg, `${reason}\nSkipping design/agy tasks; continuing with [runner:deepseek] tasks.`);
+          continue;
+        }
         writeState(stateDir, {
           status: 'paused',
           pauseKind: 'agy-quota',

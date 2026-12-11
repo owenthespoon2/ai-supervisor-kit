@@ -1293,7 +1293,7 @@ test('configurable token-saving features: resolveFeatures, selectAgyModelForTask
   );
   assert.deepEqual(
     selectAgyModelForTask('claude-opus-5-5-medium', '**X-1:** test', { fiveHourPct: 10 }, { autoStepDown: true }),
-    { model: 'claude-sonnet-5-5-medium', steppedDownFrom: 'claude-opus-5-5-medium', steppedDownReason: 'low-quota' }
+    { model: 'claude-sonnet-5-5-high', steppedDownFrom: 'claude-opus-5-5-medium', steppedDownReason: 'low-quota' }
   );
   assert.deepEqual(
     selectAgyModelForTask('claude-sonnet-5-5-medium', '**X-1 [effort:low]:** test', { fiveHourPct: 10 }, { autoStepDown: true }),
@@ -1372,4 +1372,31 @@ test('extractRouteFromFiles and runDesignPreviewBestEffort trigger for any visib
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test('per-task [runner:] routing and quota-blocked queue filter', async () => {
+  const { taskRunnerOverride, applyTaskRunner, isNonAgyRouted } = await import('./runner.mjs');
+  const { pickTask } = await import('./pick-task.mjs');
+  const claudeCfg = { provider: 'agy', model: 'claude-opus-5-5-medium', maxTurns: 160, offPeakOnly: false };
+
+  const ds = applyTaskRunner(claudeCfg, '- [ ] **API-1 [runner:deepseek]:** add endpoint');
+  assert.equal(ds.provider, 'deepseek');
+  assert.equal(ds.model, 'deepseek/deepseek-flash-thinking');
+  assert.equal(ds.offPeakOnly, true);
+  assert.equal(ds.maxTurns, 60);
+  assert.equal(ds.routedFrom, 'agy/claude-opus-5-5-medium');
+
+  assert.equal(applyTaskRunner(claudeCfg, '- [ ] **UI-1 [runner:claude]:** page'), claudeCfg);
+  assert.equal(applyTaskRunner(claudeCfg, '- [ ] **UI-1:** page'), claudeCfg);
+  assert.equal(applyTaskRunner(claudeCfg, '- [ ] **UI-1 [runner:gemini]:** page').model, 'gemini-pro-orchestrator-neon');
+  assert.equal(taskRunnerOverride('- [ ] **UI-1 [runner:claude]:** x', { provider: 'deepseek', model: 'deepseek/deepseek-flash' }).model, 'claude-opus-5-5-medium');
+
+  const board = [
+    '- [ ] **DESIGN-SLICE-A-1 [effort:low]:** redesign',
+    '- [ ] **API-1 [runner:deepseek]:** endpoint',
+    '- [ ] **API-2 [runner:deepseek] (after API-1):** later'
+  ].join('\n');
+  assert.equal(pickTask(board).id, 'DESIGN-SLICE-A-1');
+  assert.equal(pickTask(board, '', (l) => isNonAgyRouted(l, claudeCfg)).id, 'API-1');
+  assert.equal(pickTask(board.replace('API-1 [runner:deepseek]', 'API-1'), '', (l) => isNonAgyRouted(l, claudeCfg)), null);
 });
