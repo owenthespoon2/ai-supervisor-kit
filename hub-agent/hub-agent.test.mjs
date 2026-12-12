@@ -395,6 +395,24 @@ test('staging commit records a completed task once on staging only', () => {
   } finally { fs.rmSync(repo, { recursive: true, force: true }); }
 });
 
+test('staging commit returns null when nothing changed, without halting', () => {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-agent-commit-nodiff-'));
+  const git = (...args) => execFileSync('git', args, { cwd: repo, encoding: 'utf8' }).trim();
+  try {
+    git('init');
+    git('branch', '-M', 'staging');
+    git('config', 'user.name', 'Alex');
+    git('config', 'user.email', 'alex@example.test');
+    fs.writeFileSync(path.join(repo, 'fixture.txt'), 'unchanged\n');
+    git('add', '-A');
+    git('commit', '-m', 'fixture base');
+    // No change on top of the base commit: a clean no-diff finish.
+    assert.equal(commitStagedTask(repo, 'TASK-1'), null);
+    assert.equal(git('status', '--porcelain'), '');
+    assert.equal(git('log', '-1', '--format=%s'), 'fixture base');
+  } finally { fs.rmSync(repo, { recursive: true, force: true }); }
+});
+
 test('staging commit failures preserve Git stderr for the halted run state', () => {
   const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-agent-commit-fail-'));
   const git = (...args) => execFileSync('git', args, { cwd: repo, encoding: 'utf8' }).trim();

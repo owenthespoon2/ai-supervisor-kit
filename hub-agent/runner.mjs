@@ -891,7 +891,9 @@ export function commitStagedTask(repoDir, taskId) {
     execHidden('git', ['add', '-A'], { cwd: repoDir, stdio: 'pipe' });
   }, { cwd: repoDir });
   const changed = execHidden('git', ['diff', '--cached', '--name-only'], { cwd: repoDir, encoding: 'utf8' }).trim();
-  if (!changed) throw new Error(`Task ${taskId || 'unknown'} finished without a staged change to commit.`);
+  // A clean finish with nothing to stage is a valid no-diff outcome, not a failed
+  // commit. The caller records it honestly and moves on instead of halting.
+  if (!changed) return null;
   withGitLockRetry(() => {
     execHidden('git', ['commit', '-m', `feat(agent): ${taskId || 'task'} staged task`, '-m', 'Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>'], { cwd: repoDir, stdio: 'pipe' });
   }, { cwd: repoDir });
@@ -1997,18 +1999,27 @@ export async function main(argv) {
     let files = [];
     let checksPassed = false;
     let stage = 'checks';
+    let noDiff = false;
     try {
       files = changedTaskFiles(cfg.repoDir);
       checks = runRequiredTaskChecks(cfg.repoDir, files);
       checksPassed = true;
-      stage = 'commit';
-      taskCommit = commitStagedTask(cfg.repoDir, task.id);
-      console.log(`staged commit: ${taskCommit}`);
-      if (cfg.skipReview || (features.skipBlockingReview && cfg.autoPushMain)) console.log(cfg.autoPushMain ? 'Review capture skipped when autoPushMain is enabled.' : 'Review capture skipped for a project without the Hub review integration.');
-      else reviewError = await captureReviewBestEffort(() => captureReview(cfg, taskCommit));
-      stage = 'delivery';
-      if (cfg.autoPushMain) deliveredCommit = deliverStagedTaskToMain(cfg.repoDir, taskCommit, task.id, stateDir, cfg.deliveryRepoDir);
-      markLocalTaskDone(cfg.repoDir, task.id, cfg.autoPushMain ? undefined : 'Completed after checks passed.');
+      if (files.length === 0) {
+        // HYDRO-TIMELAPSE-1: a successful run that changed no files (diagnosis,
+        // plan-only, or the agent concluded nothing needed doing) is a valid
+        // outcome, not a failed commit. Record it honestly and keep going.
+        noDiff = true;
+        markLocalTaskDone(cfg.repoDir, task.id, 'Agent finished with no code change to stage.');
+      } else {
+        stage = 'commit';
+        taskCommit = commitStagedTask(cfg.repoDir, task.id);
+        console.log(`staged commit: ${taskCommit}`);
+        if (cfg.skipReview || (features.skipBlockingReview && cfg.autoPushMain)) console.log(cfg.autoPushMain ? 'Review capture skipped when autoPushMain is enabled.' : 'Review capture skipped for a project without the Hub review integration.');
+        else reviewError = await captureReviewBestEffort(() => captureReview(cfg, taskCommit));
+        stage = 'delivery';
+        if (cfg.autoPushMain) deliveredCommit = deliverStagedTaskToMain(cfg.repoDir, taskCommit, task.id, stateDir, cfg.deliveryRepoDir);
+        markLocalTaskDone(cfg.repoDir, task.id, cfg.autoPushMain ? undefined : 'Completed after checks passed.');
+      }
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error);
       const commandFailure = commandFailureDetails(error);
@@ -2039,9 +2050,9 @@ export async function main(argv) {
     const finalCommit = deliveredCommit ?? taskCommit;
     const diffStats = taskCommit ? commitDiffStats(cfg.repoDir, taskCommit) : baseDiff;
     const metrics = computeRunMetrics({ tokens: tokensRecord, steps: u.steps, durationMs: r.ms, costUsdValue: runCostUsd, costYen: yen, ...diffStats });
-    fs.appendFileSync(runsFile, JSON.stringify({ ...runRecord, metrics, commit: finalCommit, stagedCommit: taskCommit, result: 'done', failureStage: null, checkStatus: 'passed', checks, lesson: u.lesson, reviewError: reviewError || undefined }) + '\n');
-    writeState(stateDir, { status: 'running', task: task.id, step: deliveredCommit ? 'delivered to main' : 'checks passed', commit: finalCommit, yen: { total, day, task: taskYen } });
-    await notifyTaskEnd('done', finalCommit, [...checks, ...(reviewError ? [reviewError] : [])].join('; '));
+    fs.appendFileSync(runsFile, JSON.stringify({ ...runRecord, metrics, commit: finalCommit, stagedCommit: taskCommit, result: 'done', noDiff: noDiff || undefined, failureStage: null, checkStatus: 'passed', checks, lesson: u.lesson, reviewError: reviewError || undefined }) + '\n');
+    writeState(stateDir, { status: 'running', task: task.id, step: noDiff ? 'no file change needed' : (deliveredCommit ? 'delivered to main' : 'checks passed'), commit: finalCommit, yen: { total, day, task: taskYen } });
+    await notifyTaskEnd('done', finalCommit, [...(noDiff ? ['no file change needed'] : []), ...checks, ...(reviewError ? [reviewError] : [])].join('; '));
     if (features.designPreviewHook) runDesignPreviewBestEffort(cfg, task, u.lesson || '', files);
     if (features.autoRestartHub && deliveredCommit) syncAndRestartHubBestEffort(cfg, task.id);
     if (breaker.record(r.code === 0)) {
