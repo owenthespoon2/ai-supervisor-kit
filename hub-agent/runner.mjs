@@ -453,7 +453,7 @@ export function syncAndRestartHubBestEffort(cfg, taskId, execFn = execHidden, sp
       cwd: deliveryDir,
       stdio: 'pipe',
       timeout: 30_000
-    }));
+    }), { cwd: deliveryDir });
   } catch (error) {
     console.warn(`[hub-restart] git pull --ff-only skipped after ${taskId}: ${error instanceof Error ? error.message : String(error)}`);
     return false;
@@ -887,33 +887,67 @@ export function commitStagedTask(repoDir, taskId) {
   const branch = execHidden('git', ['branch', '--show-current'], { cwd: repoDir, encoding: 'utf8' }).trim();
   if (branch !== 'staging') throw new Error(`Refusing to commit overnight work on branch "${branch}", not staging.`);
   execHidden('git', ['diff', '--check'], { cwd: repoDir, stdio: 'pipe' });
-  execHidden('git', ['add', '-A'], { cwd: repoDir, stdio: 'ignore' });
+  withGitLockRetry(() => {
+    execHidden('git', ['add', '-A'], { cwd: repoDir, stdio: 'pipe' });
+  }, { cwd: repoDir });
   const changed = execHidden('git', ['diff', '--cached', '--name-only'], { cwd: repoDir, encoding: 'utf8' }).trim();
   if (!changed) throw new Error(`Task ${taskId || 'unknown'} finished without a staged change to commit.`);
-  execHidden('git', ['commit', '-m', `feat(agent): ${taskId || 'task'} staged task`, '-m', 'Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>'], { cwd: repoDir, stdio: 'pipe' });
+  withGitLockRetry(() => {
+    execHidden('git', ['commit', '-m', `feat(agent): ${taskId || 'task'} staged task`, '-m', 'Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>'], { cwd: repoDir, stdio: 'pipe' });
+  }, { cwd: repoDir });
   return execHidden('git', ['rev-parse', 'HEAD'], { cwd: repoDir, encoding: 'utf8' }).trim();
 }
 
 const GIT_LOCK_RE = /index\.lock|Unable to create .*\.lock/i;
 
+const STALE_GIT_LOCK_MAX_AGE_MS = 10_000;
+
 function sleepSync(ms) {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
 
-export function withGitLockRetry(fn, { delays = [400, 800, 1200, 1600], wait = sleepSync } = {}) {
+// A stale .git/index.lock is left behind when a git process is killed or
+// crashes mid-operation (e.g. the runner is restarted while a commit is in
+// flight). Git then refuses every index-writing command until the lock is
+// removed by hand. Remove it only when it is older than maxAgeMs so we never
+// clobber a lock a live git process still holds.
+function clearStaleGitLock(cwd, maxAgeMs = STALE_GIT_LOCK_MAX_AGE_MS) {
+  const lockPath = path.join(cwd, '.git', 'index.lock');
+  let stat;
+  try {
+    stat = fs.statSync(lockPath);
+  } catch {
+    return false; // no lock present
+  }
+  if (Date.now() - stat.mtimeMs < maxAgeMs) return false; // fresh: leave it alone
+  try {
+    fs.unlinkSync(lockPath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function withGitLockRetry(fn, { delays = [400, 800, 1200, 1600], wait = sleepSync, cwd = null } = {}) {
   for (let attempt = 0; ; attempt++) {
     try {
       return fn();
     } catch (error) {
       const msg = `${error instanceof Error ? error.message : String(error)}\n${error?.stderr ? String(error.stderr) : ''}`;
       if (!GIT_LOCK_RE.test(msg) || attempt >= delays.length) throw error;
+      // On the last allowed attempt, clear a stale index.lock first so the
+      // retry can succeed instead of failing forever on a lock a dead process
+      // left behind. Fresh locks (live git processes) are left untouched.
+      if (cwd && attempt === delays.length - 1 && clearStaleGitLock(cwd)) {
+        console.warn(`[git-lock] Removed stale .git/index.lock in ${cwd} before final retry.`);
+      }
       wait(delays[attempt]);
     }
   }
 }
 
 function git(repoDir, args, options = {}) {
-  return withGitLockRetry(() => execHidden('git', args, { cwd: repoDir, encoding: 'utf8', ...options }).trim());
+  return withGitLockRetry(() => execHidden('git', args, { cwd: repoDir, encoding: 'utf8', ...options }).trim(), { cwd: repoDir });
 }
 
 function boardTaskLineStatus(line) {
@@ -1001,8 +1035,10 @@ export function syncBoardQueueFromMain(repoDir, deliveryRepoDir = null) {
 
   if (!execHidden('git', ['status', '--porcelain'], { cwd: repoDir, encoding: 'utf8' }).trim()) return false;
   execHidden('git', ['diff', '--check'], { cwd: repoDir, stdio: 'pipe' });
-  execHidden('git', ['add', '-A'], { cwd: repoDir, stdio: 'pipe' });
-  execHidden('git', ['commit', '-m', 'chore(agent): sync BOARD queue from main', '-m', 'Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>'], { cwd: repoDir, stdio: 'pipe' });
+  withGitLockRetry(() => {
+    execHidden('git', ['add', '-A'], { cwd: repoDir, stdio: 'pipe' });
+    execHidden('git', ['commit', '-m', 'chore(agent): sync BOARD queue from main', '-m', 'Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>'], { cwd: repoDir, stdio: 'pipe' });
+  }, { cwd: repoDir });
   return true;
 }
 
@@ -1193,8 +1229,8 @@ export function deliverStagedTaskToMain(repoDir, taskCommit, taskId, stateDir, d
 export function markLocalTaskDone(repoDir, taskId, note = 'Delivered to main after checks passed.') {
   const script = path.join(repoDir, 'scripts', 'board.mjs');
   execHidden(process.execPath, [script, 'done', taskId, note], { cwd: repoDir, stdio: 'pipe' });
-  withGitLockRetry(() => execHidden('git', ['add', '--', 'BOARD.md'], { cwd: repoDir, stdio: 'pipe' }));
-  withGitLockRetry(() => execHidden('git', ['commit', '-m', `chore(agent): record ${taskId} delivery`, '-m', 'Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>'], { cwd: repoDir, stdio: 'pipe' }));
+  withGitLockRetry(() => execHidden('git', ['add', '--', 'BOARD.md'], { cwd: repoDir, stdio: 'pipe' }), { cwd: repoDir });
+  withGitLockRetry(() => execHidden('git', ['commit', '-m', `chore(agent): record ${taskId} delivery`, '-m', 'Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>'], { cwd: repoDir, stdio: 'pipe' }), { cwd: repoDir });
   return git(repoDir, ['rev-parse', 'HEAD']);
 }
 
@@ -1501,7 +1537,9 @@ export async function main(argv) {
           }
         }
       } catch (error) {
-        const reason = error instanceof Error ? error.message : String(error);
+        const detail = error instanceof Error ? error.message : String(error);
+        const output = commandFailureDetails(error).output;
+        const reason = `${detail}${output ? `\n${output.trim()}` : ''}`;
         recordPreflightFailure(stateDir, runsFile, task.id, cfg, reason);
         console.error(reason);
         await sendTelegramPing(cfg, `Agent preflight failed for ${task.id}: ${reason}\nThe staging worktree was not changed.`);
@@ -1616,9 +1654,11 @@ export async function main(argv) {
         await sendTelegramPing(cfg, `Agent paused before task ${task.id || '(unknown)'}: ${reason}`);
         return 0;
       }
-      recordPreflightFailure(stateDir, runsFile, task.id, cfg, reason);
-      console.error(reason);
-      await sendTelegramPing(cfg, `Agent preflight failed for ${task.id}: ${reason}`);
+      const output = commandFailureDetails(error).output;
+      const fullReason = `${reason}${output ? `\n${output.trim()}` : ''}`;
+      recordPreflightFailure(stateDir, runsFile, task.id, cfg, fullReason);
+      console.error(fullReason);
+      await sendTelegramPing(cfg, `Agent preflight failed for ${task.id}: ${fullReason}`);
       return 1;
     }
     let steppedDownFrom = null;

@@ -1270,6 +1270,45 @@ test('withGitLockRetry retries transient index.lock errors and gives up on non-l
   }, { delays: [10, 20], wait: () => assert.fail('should not retry non-lock error') }), /not a git repository/);
 });
 
+test('withGitLockRetry clears a stale index.lock but leaves a fresh one alone', async () => {
+  const { withGitLockRetry } = await import('./runner.mjs');
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-agent-lock-'));
+  try {
+    execFileSync('git', ['init'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.name', 'Alex'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.email', 'alex@example.test'], { cwd: repo, stdio: 'ignore' });
+    fs.writeFileSync(path.join(repo, 'BOARD.md'), '- [ ] **TASK-1:** stale lock test\n');
+    execFileSync('git', ['add', '-A'], { cwd: repo, stdio: 'ignore' });
+
+    // Plant a stale lock (20s old) and confirm the final retry removes it and commits.
+    const lockPath = path.join(repo, '.git', 'index.lock');
+    fs.writeFileSync(lockPath, '');
+    const staleSecs = Date.now() / 1000 - 20;
+    fs.utimesSync(lockPath, staleSecs, staleSecs);
+
+    const waits = [];
+    withGitLockRetry(() => {
+      execFileSync('git', ['commit', '-m', 'recovered from stale lock'], { cwd: repo, stdio: 'pipe' });
+    }, { delays: [10, 20], wait: (ms) => waits.push(ms), cwd: repo });
+
+    assert.deepEqual(waits, [10, 20]);
+    assert.equal(fs.existsSync(lockPath), false);
+    const subject = execFileSync('git', ['log', '--format=%s', '-1'], { cwd: repo, encoding: 'utf8' }).trim();
+    assert.equal(subject, 'recovered from stale lock');
+
+    // A fresh lock must NOT be removed: the retry gives up and rethrows, lock intact.
+    fs.writeFileSync(path.join(repo, 'new.txt'), 'x');
+    execFileSync('git', ['add', 'new.txt'], { cwd: repo, stdio: 'ignore' });
+    fs.writeFileSync(lockPath, '');
+    assert.throws(() => withGitLockRetry(() => {
+      execFileSync('git', ['commit', '-m', 'must not commit'], { cwd: repo, stdio: 'pipe' });
+    }, { delays: [10, 20], wait: () => {}, cwd: repo }), (err) => /index\.lock|Unable to create/.test(`${err?.message || ''}\n${err?.stderr || ''}`));
+    assert.equal(fs.existsSync(lockPath), true);
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
 test('configurable token-saving features: resolveFeatures, selectAgyModelForTask, buildWarmVerifyHint, extractPreviewRoute', async () => {
   const { resolveFeatures, selectAgyModelForTask, buildWarmVerifyHint, extractPreviewRoute } = await import('./runner.mjs');
   const defaults = resolveFeatures({});
