@@ -226,6 +226,22 @@ test('syncBoardQueueFromMain reads main BOARD via deliveryRepoDir when staging h
   } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
 });
 
+test('syncBoardQueueFromMain is idempotent when main is unchanged since the last sync', () => {
+  const f = initDeliveryFixture();
+  try {
+    f.gitAt(f.stage, 'remote', 'remove', 'origin');
+    // staging holds a done task main still has open; the merge must keep the [x]
+    const stageBoard = path.join(f.stage, 'BOARD.md');
+    fs.writeFileSync(stageBoard, '- [x] **TASK-1:** Update fixture');
+    f.gitAt(f.stage, 'add', 'BOARD.md');
+    f.gitAt(f.stage, 'commit', '-m', 'mark TASK-1 done on staging');
+
+    assert.equal(syncBoardQueueFromMain(f.stage, f.seed), true);
+    assert.equal(syncBoardQueueFromMain(f.stage, f.seed), false);
+    assert.ok(fs.readFileSync(stageBoard, 'utf8').includes('- [x] **TASK-1:'));
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+});
+
 test('review capture failures are reported without blocking the completed task', async () => {
   const logs = [];
   const error = await captureReviewBestEffort(async () => { throw new Error('fetch failed'); }, (line) => logs.push(line));

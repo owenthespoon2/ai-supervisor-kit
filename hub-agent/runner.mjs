@@ -1037,6 +1037,14 @@ export function syncBoardQueueFromMain(repoDir, deliveryRepoDir = null) {
   execHidden('git', ['diff', '--check'], { cwd: repoDir, stdio: 'pipe' });
   withGitLockRetry(() => {
     execHidden('git', ['add', '-A'], { cwd: repoDir, stdio: 'pipe' });
+  }, { cwd: repoDir });
+  // A re-sync with an unchanged main is a no-op: read-tree already reset the
+  // index to main's tree and the merged BOARD.md equals what the previous sync
+  // commit recorded, so add -A leaves nothing staged. git commit would then
+  // exit 1 with 'nothing to commit, working tree clean' and wrongly halt the
+  // agent, so bail out instead of committing.
+  if (!execHidden('git', ['diff', '--cached', '--name-only'], { cwd: repoDir, encoding: 'utf8' }).trim()) return false;
+  withGitLockRetry(() => {
     execHidden('git', ['commit', '-m', 'chore(agent): sync BOARD queue from main', '-m', 'Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>'], { cwd: repoDir, stdio: 'pipe' });
   }, { cwd: repoDir });
   return true;
@@ -1230,7 +1238,9 @@ export function markLocalTaskDone(repoDir, taskId, note = 'Delivered to main aft
   const script = path.join(repoDir, 'scripts', 'board.mjs');
   execHidden(process.execPath, [script, 'done', taskId, note], { cwd: repoDir, stdio: 'pipe' });
   withGitLockRetry(() => execHidden('git', ['add', '--', 'BOARD.md'], { cwd: repoDir, stdio: 'pipe' }), { cwd: repoDir });
-  withGitLockRetry(() => execHidden('git', ['commit', '-m', `chore(agent): record ${taskId} delivery`, '-m', 'Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>'], { cwd: repoDir, stdio: 'pipe' }), { cwd: repoDir });
+  if (execHidden('git', ['diff', '--cached', '--name-only'], { cwd: repoDir, encoding: 'utf8' }).trim()) {
+    withGitLockRetry(() => execHidden('git', ['commit', '-m', `chore(agent): record ${taskId} delivery`, '-m', 'Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>'], { cwd: repoDir, stdio: 'pipe' }), { cwd: repoDir });
+  }
   return git(repoDir, ['rev-parse', 'HEAD']);
 }
 
