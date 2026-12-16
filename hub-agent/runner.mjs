@@ -51,6 +51,104 @@ export function parseArgs(argv) {
 
 export function loadConfig(p) { return JSON.parse(fs.readFileSync(p, 'utf8')); }
 
+// Per-repository run lock, matching the Hub's apps/hub/src/lib/server/repo-run-lock.ts.
+// Locks live in <settings>/agent-run-locks/<sha256(repo path).json>. A Hub-launched
+// run's config is either <settings>/hub-agent.json (runId 'default') or
+// <settings>/agent-runs/<runId>/config.json (also hub-agent-runs/), so its lock
+// directory and runId can be derived from the config path without extra flags.
+const RUN_ID_RE = /^[0-9a-f-]{36}$/i;
+
+export function repoRunLockKey(repoDir) {
+  return createHash('sha256').update(path.resolve(repoDir).toLowerCase()).digest('hex');
+}
+
+function defaultLockPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try { process.kill(pid, 0); return true; } catch (error) { return error?.code === 'EPERM'; }
+}
+
+function readRunLockFile(file) {
+  try {
+    const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (typeof raw.repoDir !== 'string' || typeof raw.repoKey !== 'string'
+      || typeof raw.runId !== 'string' || !Number.isInteger(raw.pid) || typeof raw.acquiredAt !== 'string') return null;
+    return raw;
+  } catch { return null; }
+}
+
+export function resolveRunnerRunLock(configPath, cfg = {}) {
+  const configAbs = path.resolve(configPath);
+  const configDir = path.dirname(configAbs);
+  const parentName = path.basename(path.dirname(configDir)).toLowerCase();
+  const dirRunId = path.basename(configDir);
+  const hubRunDir = (parentName === 'agent-runs' || parentName === 'hub-agent-runs') && RUN_ID_RE.test(dirRunId);
+  const runId = typeof cfg.runId === 'string' && cfg.runId ? cfg.runId : (hubRunDir ? dirRunId : 'default');
+  if (runId !== 'default' && !RUN_ID_RE.test(runId)) throw new Error('The run ID is invalid.');
+  const settingsDir = hubRunDir ? path.dirname(path.dirname(configDir)) : configDir;
+  const lockDir = cfg.runLockDir ? path.resolve(cfg.runLockDir) : path.join(settingsDir, 'agent-run-locks');
+  const repoDir = path.resolve(cfg.repoDir);
+  return { lockDir, runId, repoDir, repoKey: repoRunLockKey(repoDir), file: path.join(lockDir, `${repoRunLockKey(repoDir)}.json`) };
+}
+
+/** Create the lock for this run, reuse our own Hub-created lock (updating the PID), or refuse if another live run owns it. */
+export function acquireRunnerRepoLock({ configPath, cfg, pid = process.pid, isAlive = defaultLockPidAlive, now = Date.now }) {
+  if (!cfg?.repoDir) throw new Error('A repository directory is required to lock a run.');
+  if (!Number.isInteger(pid) || pid <= 0) throw new Error('A process ID is required to lock a repository for a run.');
+  const info = resolveRunnerRunLock(configPath, cfg);
+  fs.mkdirSync(info.lockDir, { recursive: true });
+  const lock = { repoDir: info.repoDir, repoKey: info.repoKey, runId: info.runId, pid, acquiredAt: new Date(now()).toISOString() };
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const fd = fs.openSync(info.file, 'wx');
+      try { fs.writeFileSync(fd, JSON.stringify(lock)); } finally { fs.closeSync(fd); }
+      return { ...lock, file: info.file, lockDir: info.lockDir };
+    } catch (error) {
+      if (error?.code !== 'EEXIST') throw error;
+      const existing = readRunLockFile(info.file);
+      if (existing && existing.runId === info.runId) {
+        if (isAlive(pid)) {
+          // Hub created the lock for this run with the bootstrap PID; take it over cleanly.
+          fs.writeFileSync(info.file, JSON.stringify(lock));
+          return { ...lock, file: info.file, lockDir: info.lockDir };
+        }
+      } else if (existing && isAlive(existing.pid)) {
+        throw new Error(`Another run is already using this repository (run ${existing.runId}).`);
+      }
+      try { fs.rmSync(info.file, { force: true }); } catch { /* retry the exclusive create */ }
+    }
+  }
+  throw new Error('Could not lock this repository for a run.');
+}
+
+/** Move our lock to the current PID (keeps ownership). */
+export function updateRunnerRepoLock(lock, pid = process.pid, now = Date.now) {
+  if (!lock?.file) throw new Error('No repository run lock is held.');
+  const existing = readRunLockFile(lock.file);
+  if (!existing || existing.runId !== lock.runId) throw new Error('The repository run lock is no longer held by this run.');
+  const next = { ...existing, pid, acquiredAt: new Date(now()).toISOString() };
+  fs.writeFileSync(lock.file, JSON.stringify(next));
+  return next;
+}
+
+/** Release only a lock still owned by this run; another run's lock is never removed. */
+export function releaseRunnerRepoLock(lock, runId = lock?.runId) {
+  if (!lock?.file) return false;
+  const existing = readRunLockFile(lock.file);
+  if (existing && runId && existing.runId !== runId) return false;
+  if (!existing && !fs.existsSync(lock.file)) return false;
+  try { fs.rmSync(lock.file, { force: true }); return true; } catch { return false; }
+}
+
+function installRunLockCleanup(lock) {
+  process.once('exit', () => { try { releaseRunnerRepoLock(lock); } catch { /* best effort */ } });
+  for (const [signal, code] of [['SIGINT', 130], ['SIGTERM', 143], ['SIGHUP', 129]]) {
+    process.once(signal, () => {
+      try { releaseRunnerRepoLock(lock); } catch { /* best effort */ }
+      process.exit(code);
+    });
+  }
+}
+
 export function buildPrompt(tpl, repo, taskLine, scoutBrief = '') {
   const taskBlock = scoutBrief ? `${taskLine.trim()}\n\n${scoutBrief.trim()}` : taskLine.trim();
   return tpl.replace('{{REPO}}', repo).replace('{{TASK}}', taskBlock);
@@ -1486,6 +1584,17 @@ export async function main(argv) {
   const stopFile = path.join(stateDir, 'STOP');
   if (args.stop) { fs.writeFileSync(stopFile, new Date().toISOString()); console.log('stop file written:', stopFile); return 0; }
   fs.rmSync(stopFile, { force: true });
+
+  let runLock = null;
+  if (!args.dryRun && !args.recoverDelivery) {
+    try {
+      runLock = acquireRunnerRepoLock({ configPath: args.config, cfg });
+      installRunLockCleanup(runLock);
+    } catch (error) {
+      console.error(error instanceof Error ? error.message : String(error));
+      return 1;
+    }
+  }
 
   const tpl = fs.readFileSync(path.join(here, 'prompts', 'task.md'), 'utf8');
   const runsFile = path.join(stateDir, 'runs.jsonl');

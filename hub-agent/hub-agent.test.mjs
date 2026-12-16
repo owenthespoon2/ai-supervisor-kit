@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -12,6 +12,7 @@ import { isPeak } from './schedule.mjs';
 import { decide } from './caps.mjs';
 import { pickTask } from './pick-task.mjs';
 import { makeBreaker } from './breaker.mjs';
+import { resolveRunnerRunLock, acquireRunnerRepoLock, updateRunnerRepoLock, releaseRunnerRepoLock, repoRunLockKey } from './runner.mjs';
 
 test('pricing', () => {
   const u = { input: 1e6, output: 1e6, cacheRead: 0 };
@@ -1472,4 +1473,85 @@ test('per-task [runner:] routing and quota-blocked queue filter', async () => {
   assert.equal(pickTask(board).id, 'DESIGN-SLICE-A-1');
   assert.equal(pickTask(board, '', (l) => isNonAgyRouted(l, claudeCfg)).id, 'API-1');
   assert.equal(pickTask(board.replace('API-1 [runner:deepseek]', 'API-1'), '', (l) => isNonAgyRouted(l, claudeCfg)), null);
+});
+
+test('runner per-repo lock: unrelated repos lock independently', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kit-repo-lock-'));
+  try {
+    const cfgA = path.join(root, 'a.json');
+    const cfgB = path.join(root, 'b.json');
+    const repoA = path.join(root, 'repo-a');
+    const repoB = path.join(root, 'repo-b');
+    const a = acquireRunnerRepoLock({ configPath: cfgA, cfg: { repoDir: repoA, runId: randomUUID() }, now: () => 1000 });
+    const b = acquireRunnerRepoLock({ configPath: cfgB, cfg: { repoDir: repoB, runId: randomUUID() }, now: () => 2000 });
+    assert.notEqual(a.repoKey, b.repoKey);
+    assert.equal(repoRunLockKey(repoA), a.repoKey);
+    assert.ok(fs.existsSync(a.file));
+    assert.ok(fs.existsSync(b.file));
+    assert.ok(releaseRunnerRepoLock(a));
+    assert.ok(releaseRunnerRepoLock(b));
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('runner per-repo lock: same-repo collision is blocked, stale PID recovers', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kit-repo-lock-collision-'));
+  try {
+    const cfg = path.join(root, 'config.json');
+    const repoDir = path.join(root, 'repo');
+    const ownerRun = randomUUID();
+    const first = acquireRunnerRepoLock({ configPath: cfg, cfg: { repoDir, runId: ownerRun } });
+    assert.throws(
+      () => acquireRunnerRepoLock({ configPath: cfg, cfg: { repoDir, runId: randomUUID() }, isAlive: () => true }),
+      /Another run is already using this repository/
+    );
+    // A lock left behind by a dead process is recovered by the next run.
+    fs.writeFileSync(first.file, JSON.stringify({ ...first, pid: 999999, runId: randomUUID(), acquiredAt: new Date(0).toISOString() }));
+    const recovered = acquireRunnerRepoLock({ configPath: cfg, cfg: { repoDir, runId: randomUUID() }, isAlive: () => false, now: () => 5000 });
+    assert.equal(recovered.pid, process.pid);
+    assert.equal(recovered.acquiredAt, new Date(5000).toISOString());
+    assert.ok(releaseRunnerRepoLock(recovered));
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('runner per-repo lock: Hub-launched run reuses its own runId lock and updates the PID', () => {
+  const settings = fs.mkdtempSync(path.join(os.tmpdir(), 'kit-repo-lock-hub-'));
+  try {
+    const runId = randomUUID();
+    const configPath = path.join(settings, 'agent-runs', runId, 'config.json');
+    const repoDir = path.join(settings, 'repo');
+    const info = resolveRunnerRunLock(configPath, { repoDir });
+    assert.equal(info.runId, runId);
+    assert.equal(info.lockDir, path.join(settings, 'agent-run-locks'));
+    assert.equal(info.file, path.join(settings, 'agent-run-locks', repoRunLockKey(repoDir) + '.json'));
+    fs.mkdirSync(info.lockDir, { recursive: true });
+    const hubLock = { repoDir: path.resolve(repoDir), repoKey: info.repoKey, runId, pid: process.pid, acquiredAt: new Date(1000).toISOString() };
+    fs.writeFileSync(info.file, JSON.stringify(hubLock));
+    const acquired = acquireRunnerRepoLock({ configPath, cfg: { repoDir }, pid: process.pid, isAlive: () => true, now: () => 9000 });
+    assert.equal(acquired.runId, runId);
+    assert.equal(JSON.parse(fs.readFileSync(info.file, 'utf8')).acquiredAt, new Date(9000).toISOString());
+    const updated = updateRunnerRepoLock(acquired, 4242, () => 10000);
+    assert.equal(updated.pid, 4242);
+    assert.equal(JSON.parse(fs.readFileSync(info.file, 'utf8')).pid, 4242);
+    // The default Hub run (config at <settings>/hub-agent.json) uses runId 'default'.
+    const defaultInfo = resolveRunnerRunLock(path.join(settings, 'hub-agent.json'), { repoDir });
+    assert.equal(defaultInfo.runId, 'default');
+    assert.equal(defaultInfo.lockDir, path.join(settings, 'agent-run-locks'));
+  } finally { fs.rmSync(settings, { recursive: true, force: true }); }
+});
+
+test('runner per-repo lock: release and update never touch another run lock', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kit-repo-lock-owner-'));
+  try {
+    const cfg = path.join(root, 'config.json');
+    const repoDir = path.join(root, 'repo');
+    const ours = acquireRunnerRepoLock({ configPath: cfg, cfg: { repoDir, runId: randomUUID() } });
+    assert.equal(releaseRunnerRepoLock(ours, randomUUID()), false);
+    assert.ok(fs.existsSync(ours.file));
+    const other = { ...ours, runId: randomUUID() };
+    fs.writeFileSync(ours.file, JSON.stringify(other));
+    assert.equal(releaseRunnerRepoLock(ours), false);
+    assert.throws(() => updateRunnerRepoLock(ours, 555), /no longer held by this run/);
+    assert.ok(fs.existsSync(ours.file));
+    assert.equal(JSON.parse(fs.readFileSync(ours.file, 'utf8')).runId, other.runId);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
