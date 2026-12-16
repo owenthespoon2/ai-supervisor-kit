@@ -1710,7 +1710,7 @@ export async function main(argv) {
     const features = resolveFeatures(cfg);
     const activeFeatures = Object.entries(features).filter(([, on]) => on).map(([k]) => k);
     const prompt = buildPrompt(tpl, cfg.repoDir, task.line, scoutBrief) + buildWarmVerifyHint(task.line, features);
-    const estNext = (cfg.provider === 'copilot' || isCli || isAgy) ? 0 : avg;
+    const estNext = (cfg.provider === 'copilot' || isCli || isAgy || cfg.provider === 'opencode' || /free/i.test(model)) ? 0 : avg;
     const d = decide({ spent: { task: 0, day, total }, caps: cfg.caps, estNext, offPeakOnly: cfg.offPeakOnly, peak: isPeak(new Date()) });
 
     if (args.dryRun) {
